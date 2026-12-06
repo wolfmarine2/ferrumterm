@@ -1,0 +1,28 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local release outputs & portable runtime data
+/release/
+/data/
+portable.flag
+
+# Local databases, logs, secrets & SSH keys
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.rdp
+*.pem
+*.ppk
+id_rsa
+id_ed25519
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp

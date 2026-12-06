@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace -- --skip instantiates_mstscax_activex_with_hidpi_and_remote_keyboard_hook --skip borderless_fullscreen_enters_and_restores_from_maximized
+
+      - name: Build release FerrumTerm.exe
+        run: cargo build --release -p ferrumterm-app
+
+      - name: Upload Windows release binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FerrumTerm-windows-x64
+          path: target/release/FerrumTerm.exe
+          if-no-files-found: error

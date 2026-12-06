@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-types",
+    "crates/vault-store",
+    "crates/terminal-pipeline",
+    "crates/proto-pty",
+    "crates/proto-ssh",
+    "crates/proto-rdp",
+    "crates/proto-legacy",
+    "crates/net-tools",
+    "crates/ferrumterm-app",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+authors = ["zhangzc"]
+repository = "https://github.com/wolfmarine2/ferrumterm"
+homepage = "https://github.com/wolfmarine2/ferrumterm"
+description = "100% pure-Rust native Windows remote operations workbench (SSH, GPU RDP, SFTP, VNC, Telnet, Serial, WSL2)"
+keywords = ["ssh", "rdp", "terminal", "sftp", "windows"]
+categories = ["command-line-utilities", "network-programming", "gui"]
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
+zeroize = { version = "1.8", features = ["derive"] }
+regex = "1"
+rand = "0.9"
+dirs = "6"
+
+# Workspace crates
+core-types = { path = "crates/core-types" }
+vault-store = { path = "crates/vault-store" }
+terminal-pipeline = { path = "crates/terminal-pipeline" }
+proto-pty = { path = "crates/proto-pty" }
+proto-ssh = { path = "crates/proto-ssh" }
+proto-rdp = { path = "crates/proto-rdp" }
+proto-legacy = { path = "crates/proto-legacy" }
+net-tools = { path = "crates/net-tools" }
+
+[profile.release]
+strip = true
+lto = "thin"
+opt-level = 3

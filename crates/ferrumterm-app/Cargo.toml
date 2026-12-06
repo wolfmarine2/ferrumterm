@@ -1,0 +1,42 @@
+[package]
+name = "ferrumterm-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "FerrumTerm"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "clipboard",
+] }
+vt100 = "0.18"
+rfd = { version = "0.18", default-features = false }
+arboard = { version = "3.7", default-features = false }
+raw-window-handle = "0.6"
+
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+
+core-types.workspace = true
+vault-store.workspace = true
+terminal-pipeline.workspace = true
+proto-pty.workspace = true
+proto-ssh.workspace = true
+proto-rdp.workspace = true
+proto-legacy.workspace = true
+net-tools.workspace = true

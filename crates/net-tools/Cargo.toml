@@ -1,0 +1,12 @@
+[package]
+name = "net-tools"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tokio.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+ssh-key = { version = "0.6", features = ["ed25519", "rsa", "rand_core"] }
+rsa = "0.9"

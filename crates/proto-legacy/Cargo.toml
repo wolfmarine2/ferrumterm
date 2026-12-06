@@ -1,0 +1,12 @@
+[package]
+name = "proto-legacy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+serialport = "4.10"
+des = "0.8"
+cipher = "0.4"
