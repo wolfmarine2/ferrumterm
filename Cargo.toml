@@ -18,7 +18,6 @@ edition = "2021"
 license = "MIT"
 authors = ["zhangzc"]
 repository = "https://github.com/wolfmarine2/ferrumterm"
-homepage = "https://github.com/wolfmarine2/ferrumterm"
 description = "100% pure-Rust native Windows remote operations workbench (SSH, GPU RDP, SFTP, VNC, Telnet, Serial, WSL2)"
 keywords = ["ssh", "rdp", "terminal", "sftp", "windows"]
 categories = ["command-line-utilities", "network-programming", "gui"]
