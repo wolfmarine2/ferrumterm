@@ -2,7 +2,7 @@
 
 All notable changes to **FerrumTerm** are documented in this file.
 
-## [0.2.0] - 2026-12-06
+## [0.1.1] - 2026-12-06
 
 ### Added
 - **100% Pure-Rust Native Windows Desktop GUI** (`eframe` / `egui` OpenGL) replacing all web/WebView2 layers; outputs single-file `FerrumTerm.exe` with zero non-system DLL dependencies.

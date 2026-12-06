@@ -1903,7 +1903,7 @@ fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_title("FerrumTerm — 纯 Rust 原生远程运维工作台")
+            .with_title(concat!("FerrumTerm v", env!("CARGO_PKG_VERSION"), " — 纯 Rust 原生远程运维工作台"))
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([640.0, 420.0]),
         ..Default::default()
