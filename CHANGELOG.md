@@ -2,6 +2,19 @@
 
 All notable changes to **FerrumTerm** are documented in this file.
 
+## [0.1.3] - 2026-12-06
+
+### Added
+- **Full Export & Import Backup Suite (`Export` / `Import` Modals)**:
+  - Prominent **`↓ 导入`** / **`↑ 导出`** buttons in the Hosts sidebar header, folder right-click menu (`↑ 导出此群组...`), Toolbox panel, and Welcome dashboard.
+  - Export all configurations (folders, sessions, SSH tunnels, macros, jump host links) or a single folder subtree, with optional **Argon2id + AES-256-GCM password-encrypted credentials** for secure cross-machine migration (or password-free plain JSON for team sharing).
+  - Auto-detecting Import modal with instant content preview supporting **FerrumTerm JSON (`v1`/`v2`)**, **INI bookmarks (`.mxtsessions` / `.ini`)**, and one-click **`~/.ssh/config`** import, plus conflict resolution policies (**Skip duplicates**, **Overwrite existing**, **Keep both**).
+- **Hierarchical Full-Path Folder Selectors**:
+  - Display full tree-ordered paths (e.g., `[群组] 公司 / wireguard`, `[群组] 私人 / 本地`) across **Session Edit/Create**, **Folder Create/Rename** (with descendant cycle guard), **Move Session**, and **Export Scope** selectors so nested same-name groups are always clearly distinguishable.
+
+### Fixed
+- **Nested Same-Name Folder Deduplication on Import**: Matched imported folders (both JSON and `.mxtsessions` INI) strictly by full hierarchical path instead of leaf name, preventing nested same-name folders (such as `公司\本地` and `私人\本地`) from merging together.
+
 ## [0.1.2] - 2026-12-06
 
 ### Fixed
