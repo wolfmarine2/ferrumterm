@@ -2,6 +2,15 @@
 
 All notable changes to **FerrumTerm** are documented in this file.
 
+## [0.1.4] - 2026-12-07
+
+### Fixed
+- **Multi-Session RDP White Screen & Cross-Session Interference**:
+  - Switched embedded `MsTscAx` extended property `EnableHardwareMode` to `false` (multi-instance-safe GDI/DWM presenter) to prevent DirectX/DirectComposition swapchain contention and pure white screens when opening 2+ concurrent RDP sessions inside the OpenGL host window.
+  - Restricted `ensure_clip_siblings_proc` to direct children of `main_hwnd` (`GetParent(child) == Ok(main_hwnd)`), preventing newly opened RDP sessions from mutating `WS_CLIPSIBLINGS` on existing RDP sessions' internal `OPWindowClass` / `IHWindowClass` windows.
+  - Removed the destructive `Reconnect(w, h)` fallback inside `fit_display_on_ui_thread` and gated dynamic `UpdateSessionDisplaySettings` on visible + live `IHWindowClass`, preventing mid-logon interruptions that could wedge remote Windows `Remote Desktop Configuration` (`SessionEnv`).
+  - Converted `sync_native_rdp_hwnds` to a strict two-pass hide-then-show pipeline, hid overlapping single-pane RDP controls before creating a new session, added `RedrawWindow(RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW)` on visibility restore, and guarded `WM_ACTIVATE` focus restoration in split-pane mode.
+
 ## [0.1.3] - 2026-12-06
 
 ### Added
