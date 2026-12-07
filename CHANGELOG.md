@@ -2,6 +2,20 @@
 
 All notable changes to **FerrumTerm** are documented in this file.
 
+## [0.1.2] - 2026-12-06
+
+### Fixed
+- **RDP Remote `Shift` & Keyboard Shortcuts (Uppercase/Symbols, IME Toggle, `Ctrl`/`Alt`/`Win`)**:
+  - Unregistered `winit`'s process-wide Raw Keyboard input (`RIDEV_REMOVE`) so embedded `mstscax.dll` retains uncontested keyboard ownership.
+  - Guarded embedded RDP container subtrees against `winit`'s `ImmAssociateContextEx(main_hwnd, NULL, IACE_CHILDREN)` calls, automatically restoring default `HIMC` whenever `winit` clears child IME contexts.
+  - Added full ActiveX OLE message-loop pre-translation (`IOleInPlaceActiveObject::TranslateAccelerator` via `winit`'s `with_msg_hook`, strictly distinguishing `S_OK` vs `S_FALSE`), `WM_ACTIVATE` -> `OnFrameWindowActivate`, `WS_EX_CONTROLPARENT` / `WS_TABSTOP` / `WM_GETDLGCODE(DLGC_WANTALLKEYS)`, automatic focus handoff to `IHWindowClass` after connection, and `F11` focus guard when RDP is active.
+  - Upgraded native ActiveX ProgID preference to Windows 11 native `MsTscAx.MsTscAx.12` with `AcceleratorPassthrough` and `EnableWindowsKey` enabled.
+  - Added complete `Shift` / `Ctrl` / `Alt` / `Win` modifier key press/release synchronization for pure-Rust `IronRDP` and `VNC` engines.
+
+### Added
+- **RDP Modifier Reset (`重置按键`)**: Automatically releases stuck remote modifier keys (`Shift`/`Ctrl`/`Alt`/`Win`) via `IMsRdpClientNonScriptable::SendKeys` on window deactivation, plus one-click reset buttons in both the embedded RDP toolbar and fullscreen top bar.
+- **Per-Session RDP Keyboard Hook Mode Switcher**: Switch live between `全远程 (1)` / `仅全屏 (2)` / `本机兼容 (0)` directly from the RDP toolbar or session settings dialog with automatic Vault persistence.
+
 ## [0.1.1] - 2026-12-06
 
 ### Added
