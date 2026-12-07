@@ -1111,6 +1111,18 @@ impl FerrumTermApp {
                             }
                         }
                     }
+                    RdpToolbarAction::PersistKeyboardHookMode { session_id, mode } => {
+                        if let Some(sid) = session_id {
+                            if let Some(mut cfg) =
+                                self.sessions.iter().find(|s| s.id == sid).cloned()
+                            {
+                                cfg.options.rdp_keyboard_hook_mode = mode;
+                                if self.mgr.vault.save_session(cfg).is_ok() {
+                                    self.reload_catalog();
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1194,8 +1206,12 @@ impl eframe::App for FerrumTermApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        // F11 global fullscreen shortcut
-        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+        // F11 global fullscreen shortcut (never hijack when native RDP has keyboard focus!)
+        #[cfg(windows)]
+        let rdp_has_kbd = proto_rdp::native_win::is_rdp_focused();
+        #[cfg(not(windows))]
+        let rdp_has_kbd = false;
+        if !rdp_has_kbd && ctx.input(|i| i.key_pressed(egui::Key::F11)) {
             let next = !self.is_fullscreen;
             self.set_fullscreen(&ctx, next);
         }
@@ -1901,13 +1917,22 @@ fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
 }
 
 fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title(concat!("FerrumTerm v", env!("CARGO_PKG_VERSION"), " — 纯 Rust 原生远程运维工作台"))
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([640.0, 420.0]),
         ..Default::default()
     };
+
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        options.event_loop_builder = Some(Box::new(|builder| {
+            builder.with_msg_hook(|msg_ptr| proto_rdp::native_win::rdp_winit_msg_hook(msg_ptr));
+        }));
+    }
 
     eframe::run_native(
         "FerrumTerm",

@@ -42,6 +42,7 @@ pub struct SessionFormState {
     pub rdp_domain: String,
     pub rdp_width: String,
     pub rdp_height: String,
+    pub rdp_keyboard_hook_mode: i32,
     // SSH options
     pub syntax_highlight: bool,
     pub sftp_follow_cwd: bool,
@@ -97,6 +98,7 @@ impl SessionFormState {
             rdp_domain: String::new(),
             rdp_width: "1920".to_string(),
             rdp_height: "1080".to_string(),
+            rdp_keyboard_hook_mode: 1,
             syntax_highlight: true,
             sftp_follow_cwd: true,
             remote_monitor: true,
@@ -150,6 +152,7 @@ impl SessionFormState {
             rdp_domain: s.options.rdp_domain.clone().unwrap_or_default(),
             rdp_width: s.options.rdp_width.max(800).to_string(),
             rdp_height: s.options.rdp_height.max(600).to_string(),
+            rdp_keyboard_hook_mode: s.options.rdp_keyboard_hook_mode.clamp(0, 2),
             syntax_highlight: s.options.syntax_highlight,
             sftp_follow_cwd: s.options.sftp_follow_cwd,
             remote_monitor: s.options.remote_monitor,
@@ -763,6 +766,14 @@ fn render_session_form(
                         .desired_width(360.0),
                 );
                 ui.end_row();
+
+                ui.label("远程快捷键:");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut form.rdp_keyboard_hook_mode, 1, "全远程 (推荐)");
+                    ui.selectable_value(&mut form.rdp_keyboard_hook_mode, 2, "仅全屏远程");
+                    ui.selectable_value(&mut form.rdp_keyboard_hook_mode, 0, "本机兼容");
+                });
+                ui.end_row();
             } else if matches!(form.protocol, ProtocolKind::Ssh | ProtocolKind::Sftp) {
                 ui.label("跳板机:");
                 let jump_lbl = form
@@ -988,6 +999,7 @@ fn build_save_outcome(form: &SessionFormState, connect_now: bool) -> ModalOutcom
     };
     opts.rdp_width = form.rdp_width.trim().parse().unwrap_or(1920);
     opts.rdp_height = form.rdp_height.trim().parse().unwrap_or(1080);
+    opts.rdp_keyboard_hook_mode = form.rdp_keyboard_hook_mode.clamp(0, 2);
     opts.serial_port = Some(form.serial_port.trim().to_string());
     opts.serial_baud = form.serial_baud.trim().parse().unwrap_or(115200);
     opts.serial_parity = form.serial_parity.clone();

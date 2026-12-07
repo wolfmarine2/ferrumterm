@@ -152,6 +152,8 @@ pub struct RdpUiState {
     pub desktop_w: u32,
     pub desktop_h: u32,
     pub desktop_scale: u32,
+    pub keyboard_hook_mode: i32,
+    pub last_modifiers: egui::Modifiers,
     pub last_rect_phys: (i32, i32, i32, i32),
     pub last_monitor_dpi: u32,
     pub last_move_gen: u64,
@@ -856,6 +858,7 @@ impl SessionManager {
                         let (vx, vy, vw, vh) = view_rect;
                         let init_w = vw.max(800);
                         let init_h = vh.max(560);
+                        let hook_mode = cfg.options.rdp_keyboard_hook_mode.clamp(0, 2);
                         let native_cfg = proto_rdp::native_win::NativeRdpConfig {
                             host: cfg.host.clone(),
                             port,
@@ -869,6 +872,7 @@ impl SessionManager {
                             view_y: vy,
                             view_w: init_w,
                             view_h: init_h,
+                            keyboard_hook_mode: hook_mode,
                         };
                         let ev_det = self.event_tx.clone();
                         let ctx_det = self.ctx.clone();
@@ -915,6 +919,8 @@ impl SessionManager {
                                 desktop_w: desk_w,
                                 desktop_h: desk_h,
                                 desktop_scale: desk_scale,
+                                keyboard_hook_mode: hook_mode,
+                                last_modifiers: egui::Modifiers::NONE,
                                 last_rect_phys: (vx, vy, init_w, init_h),
                                 last_monitor_dpi: proto_rdp::native_win::get_window_dpi(self.main_hwnd),
                                 last_move_gen: proto_rdp::native_win::main_window_move_generation(),
@@ -1026,6 +1032,8 @@ impl SessionManager {
                         desktop_w: width as u32,
                         desktop_h: height as u32,
                         desktop_scale: 100,
+                        keyboard_hook_mode: 1,
+                        last_modifiers: egui::Modifiers::NONE,
                         last_rect_phys: (0, 0, 0, 0),
                         last_monitor_dpi: 96,
                         last_move_gen: 0,
@@ -1128,6 +1136,8 @@ impl SessionManager {
                         desktop_w: 1024,
                         desktop_h: 768,
                         desktop_scale: 100,
+                        keyboard_hook_mode: 0,
+                        last_modifiers: egui::Modifiers::NONE,
                         last_rect_phys: (0, 0, 0, 0),
                         last_monitor_dpi: 96,
                         last_move_gen: 0,

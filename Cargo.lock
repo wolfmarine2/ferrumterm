@@ -1596,6 +1596,7 @@ dependencies = [
  "uuid",
  "vault-store",
  "vt100",
+ "winit",
 ]
 
 [[package]]

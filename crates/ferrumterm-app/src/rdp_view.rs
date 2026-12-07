@@ -27,6 +27,10 @@ pub enum RdpToolbarAction {
     },
     ToggleFullscreen,
     ReconnectSession(Uuid),
+    PersistKeyboardHookMode {
+        session_id: Option<String>,
+        mode: i32,
+    },
 }
 
 /// Renders either Native GPU Embedded RDP (`mstscax`), Pure-Rust IronRDP, or Pure-Rust VNC
@@ -261,14 +265,66 @@ pub fn render_graphical_pane(
                             );
                             if is_native_rdp {
                                 ui.separator();
-                                ui.label(
-                                    RichText::new("[远程快捷键]")
-                                        .size(11.0)
-                                        .color(GREEN),
-                                )
-                                .on_hover_text(
-                                    "已开启 KeyboardHookMode=1：聚焦远程桌面时 Win+D / Win+E / Win+R / Alt+Tab 均发送到远程主机",
-                                );
+                                if ui
+                                    .small_button("重置按键")
+                                    .on_hover_text(
+                                        "立即释放远程 Shift / Ctrl / Alt / Win 修饰键状态并重新聚焦远程桌面（解决按键卡死/失灵）",
+                                    )
+                                    .clicked()
+                                {
+                                    #[cfg(windows)]
+                                    {
+                                        match proto_rdp::native_win::reset_rdp_modifiers_on_ui_thread(tab_id) {
+                                            Ok(()) => mgr.emit_toast(
+                                                crate::session_mgr::ToastLevel::Info,
+                                                "已重置远程 Shift / Ctrl / Alt / Win 修饰键并重新聚焦",
+                                            ),
+                                            Err(e) => mgr.emit_toast(
+                                                crate::session_mgr::ToastLevel::Warn,
+                                                format!("重置修饰键失败: {e}"),
+                                            ),
+                                        }
+                                    }
+                                }
+                                let (hk_lbl, hk_col, next_mode) = match rdp.keyboard_hook_mode {
+                                    1 => ("[快捷键: 全远程]", GREEN, 2),
+                                    2 => ("[快捷键: 仅全屏]", ACCENT, 0),
+                                    _ => ("[快捷键: 本机兼容]", AMBER, 1),
+                                };
+                                if ui
+                                    .small_button(RichText::new(hk_lbl).size(11.0).color(hk_col))
+                                    .on_hover_text(
+                                        "点击切换 RDP 键盘钩子模式（自动重连生效）：\n• 全远程 (1)：窗口和全屏时 Win+D / Alt+Tab 等均发往远程\n• 仅全屏 (2)：仅全屏时接管系统快捷键，窗口模式兼容本机输入法\n• 本机兼容 (0)：关闭底层键盘钩子，适合排查 Shift / 第三方输入法冲突",
+                                    )
+                                    .clicked()
+                                {
+                                    #[cfg(windows)]
+                                    {
+                                        match proto_rdp::native_win::set_keyboard_hook_mode_on_ui_thread(
+                                            tab_id,
+                                            next_mode,
+                                        ) {
+                                            Ok(applied) => {
+                                                rdp.keyboard_hook_mode = applied;
+                                                rdp.initial_fit_done = false;
+                                                rdp.connected_at = Instant::now();
+                                                rdp.pending_fit_at = Some(
+                                                    Instant::now() + Duration::from_millis(1600),
+                                                );
+                                                action = Some(
+                                                    RdpToolbarAction::PersistKeyboardHookMode {
+                                                        session_id: session_id.clone(),
+                                                        mode: applied,
+                                                    },
+                                                );
+                                            }
+                                            Err(e) => mgr.emit_toast(
+                                                crate::session_mgr::ToastLevel::Error,
+                                                format!("切换快捷键模式失败: {e}"),
+                                            ),
+                                        }
+                                    }
+                                }
                             }
                         });
                     });
@@ -445,6 +501,13 @@ pub fn render_graphical_pane(
                 });
             }
         }
+        #[cfg(windows)]
+        if !detached && !rdp_fs && !modal_open && !egui::Popup::is_any_open(ui.ctx()) {
+            proto_rdp::native_win::focus_rdp_if_connected_on_ui_thread(tab_id);
+            if resp.clicked() {
+                proto_rdp::native_win::focus_rdp_on_ui_thread(tab_id);
+            }
+        }
         let _ = resp;
         return action;
     }
@@ -610,13 +673,51 @@ pub fn render_graphical_pane(
             }
         }
 
-        // Keyboard events when focused
-        if ui.memory(|m| m.has_focus(focus_id)) {
-            let events = ui.input(|i| i.events.clone());
+        // Keyboard events when focused (including full Shift / Ctrl / Alt / Win modifier sync!)
+        let has_focus = ui.memory(|m| m.has_focus(focus_id));
+        if has_focus {
+            let (cur_mods, events) = ui.input(|i| (i.modifiers, i.events.clone()));
+            let prev_mods = tab
+                .rdp
+                .as_ref()
+                .map(|r| r.last_modifiers)
+                .unwrap_or(egui::Modifiers::NONE);
+
+            if prev_mods != cur_mods {
+                if tab.protocol == ProtocolKind::Rdp {
+                    for (sc, ext, pressed) in diff_modifier_scancodes(prev_mods, cur_mods) {
+                        mgr.send_ironrdp_input(
+                            tab,
+                            RdpInputCmd::Key {
+                                pressed,
+                                scancode: sc,
+                                extended: ext,
+                            },
+                        );
+                    }
+                } else if tab.protocol == ProtocolKind::Vnc {
+                    for (ks, pressed) in diff_modifier_keysyms(prev_mods, cur_mods) {
+                        mgr.send_vnc_input(tab, VncInputCmd::Key { pressed, keysym: ks });
+                    }
+                }
+                if let Some(r) = tab.rdp.as_mut() {
+                    r.last_modifiers = cur_mods;
+                }
+            }
+
             for ev in events {
-                if let egui::Event::Key { key, pressed, .. } = ev {
+                if let egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed,
+                    ..
+                } = ev
+                {
+                    let eff_key = physical_key.unwrap_or(key);
                     if tab.protocol == ProtocolKind::Rdp {
-                        if let Some((sc, ext)) = egui_key_to_scancode(key) {
+                        if let Some((sc, ext)) = egui_key_to_scancode(eff_key)
+                            .or_else(|| egui_key_to_scancode(key))
+                        {
                             mgr.send_ironrdp_input(
                                 tab,
                                 RdpInputCmd::Key {
@@ -627,10 +728,42 @@ pub fn render_graphical_pane(
                             );
                         }
                     } else if tab.protocol == ProtocolKind::Vnc {
-                        if let Some(ks) = egui_key_to_x11_keysym(key) {
+                        if let Some(ks) = egui_key_to_x11_keysym(key)
+                            .or_else(|| egui_key_to_x11_keysym(eff_key))
+                        {
                             mgr.send_vnc_input(tab, VncInputCmd::Key { pressed, keysym: ks });
                         }
                     }
+                }
+            }
+        } else {
+            // Release any held remote modifiers cleanly when graphical pane loses focus
+            let prev_mods = tab
+                .rdp
+                .as_ref()
+                .map(|r| r.last_modifiers)
+                .unwrap_or(egui::Modifiers::NONE);
+            if prev_mods != egui::Modifiers::NONE {
+                if tab.protocol == ProtocolKind::Rdp {
+                    for (sc, ext, pressed) in
+                        diff_modifier_scancodes(prev_mods, egui::Modifiers::NONE)
+                    {
+                        mgr.send_ironrdp_input(
+                            tab,
+                            RdpInputCmd::Key {
+                                pressed,
+                                scancode: sc,
+                                extended: ext,
+                            },
+                        );
+                    }
+                } else if tab.protocol == ProtocolKind::Vnc {
+                    for (ks, pressed) in diff_modifier_keysyms(prev_mods, egui::Modifiers::NONE) {
+                        mgr.send_vnc_input(tab, VncInputCmd::Key { pressed, keysym: ks });
+                    }
+                }
+                if let Some(r) = tab.rdp.as_mut() {
+                    r.last_modifiers = egui::Modifiers::NONE;
                 }
             }
         }
@@ -673,7 +806,7 @@ fn egui_key_to_scancode(key: Key) -> Option<(u8, bool)> {
         Key::Num9 => (0x0A, false),
         Key::Num0 => (0x0B, false),
         Key::Minus => (0x0C, false),
-        Key::Equals => (0x0D, false),
+        Key::Equals | Key::Plus => (0x0D, false),
         Key::Backspace => (0x0E, false),
         Key::Tab => (0x0F, false),
         Key::Q => (0x10, false),
@@ -698,10 +831,10 @@ fn egui_key_to_scancode(key: Key) -> Option<(u8, bool)> {
         Key::J => (0x24, false),
         Key::K => (0x25, false),
         Key::L => (0x26, false),
-        Key::Semicolon => (0x27, false),
+        Key::Semicolon | Key::Colon => (0x27, false),
         Key::Quote => (0x28, false),
         Key::Backtick => (0x29, false),
-        Key::Backslash => (0x2B, false),
+        Key::Backslash | Key::Pipe => (0x2B, false),
         Key::Z => (0x2C, false),
         Key::X => (0x2D, false),
         Key::C => (0x2E, false),
@@ -711,7 +844,7 @@ fn egui_key_to_scancode(key: Key) -> Option<(u8, bool)> {
         Key::M => (0x32, false),
         Key::Comma => (0x33, false),
         Key::Period => (0x34, false),
-        Key::Slash => (0x35, false),
+        Key::Slash | Key::Questionmark => (0x35, false),
         Key::Space => (0x39, false),
         Key::F1 => (0x3B, false),
         Key::F2 => (0x3C, false),
@@ -805,7 +938,97 @@ fn egui_key_to_x11_keysym(key: Key) -> Option<u32> {
         Key::Num7 => b'7' as u32,
         Key::Num8 => b'8' as u32,
         Key::Num9 => b'9' as u32,
+        Key::Minus => b'-' as u32,
+        Key::Equals => b'=' as u32,
+        Key::Plus => b'+' as u32,
+        Key::OpenBracket => b'[' as u32,
+        Key::CloseBracket => b']' as u32,
+        Key::Semicolon => b';' as u32,
+        Key::Colon => b':' as u32,
+        Key::Quote => b'\'' as u32,
+        Key::Backtick => b'`' as u32,
+        Key::Backslash => b'\\' as u32,
+        Key::Pipe => b'|' as u32,
+        Key::Comma => b',' as u32,
+        Key::Period => b'.' as u32,
+        Key::Slash => b'/' as u32,
+        Key::Questionmark => b'?' as u32,
         _ => return None,
     };
     Some(ks)
+}
+
+/// Computes IronRDP AT scancode transitions `(scancode, extended, pressed)` when modifier
+/// keys (`Shift`, `Ctrl`, `Alt`, `Win/Super`) change between frames.
+fn diff_modifier_scancodes(
+    prev: egui::Modifiers,
+    cur: egui::Modifiers,
+) -> Vec<(u8, bool, bool)> {
+    let mut out = Vec::new();
+    let pairs = [
+        (prev.shift, cur.shift, 0x2A, false),        // Left Shift
+        (prev.ctrl, cur.ctrl, 0x1D, false),          // Left Ctrl
+        (prev.alt, cur.alt, 0x38, false),            // Left Alt
+        (prev.mac_cmd, cur.mac_cmd, 0x5B, true),     // Super / Left Win
+    ];
+    for (was, is, sc, ext) in pairs {
+        if was != is {
+            out.push((sc, ext, is));
+        }
+    }
+    out
+}
+
+/// Computes VNC X11 keysym transitions `(keysym, pressed)` when modifier keys change.
+fn diff_modifier_keysyms(prev: egui::Modifiers, cur: egui::Modifiers) -> Vec<(u32, bool)> {
+    let mut out = Vec::new();
+    let pairs = [
+        (prev.shift, cur.shift, 0xFFE1),     // XK_Shift_L
+        (prev.ctrl, cur.ctrl, 0xFFE3),       // XK_Control_L
+        (prev.alt, cur.alt, 0xFFE9),         // XK_Alt_L
+        (prev.mac_cmd, cur.mac_cmd, 0xFFEB), // XK_Super_L
+    ];
+    for (was, is, ks) in pairs {
+        if was != is {
+            out.push((ks, is));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifier_diff_emits_shift_ctrl_alt_press_and_release() {
+        let shift_down = egui::Modifiers {
+            shift: true,
+            ..egui::Modifiers::NONE
+        };
+        assert_eq!(
+            diff_modifier_scancodes(egui::Modifiers::NONE, shift_down),
+            vec![(0x2A, false, true)]
+        );
+        assert_eq!(
+            diff_modifier_keysyms(egui::Modifiers::NONE, shift_down),
+            vec![(0xFFE1, true)]
+        );
+
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..egui::Modifiers::NONE
+        };
+        assert_eq!(
+            diff_modifier_scancodes(shift_down, ctrl_shift),
+            vec![(0x1D, false, true)]
+        );
+        assert_eq!(
+            diff_modifier_scancodes(ctrl_shift, egui::Modifiers::NONE),
+            vec![(0x2A, false, false), (0x1D, false, false)]
+        );
+        assert_eq!(egui_key_to_scancode(Key::Plus), Some((0x0D, false)));
+        assert_eq!(egui_key_to_scancode(Key::Colon), Some((0x27, false)));
+    }
 }

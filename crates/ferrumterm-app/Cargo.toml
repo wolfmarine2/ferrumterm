@@ -39,3 +39,6 @@ proto-ssh.workspace = true
 proto-rdp.workspace = true
 proto-legacy.workspace = true
 net-tools.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winit = { version = "0.30", default-features = false }

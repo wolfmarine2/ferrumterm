@@ -92,6 +92,9 @@ pub struct SessionOptions {
     pub rdp_width: u16,
     pub rdp_height: u16,
     pub rdp_domain: Option<String>,
+    /// KeyboardHookMode for native mstscax RDP: 1 = remote always (default), 2 = fullscreen only, 0 = local
+    #[serde(default = "default_rdp_keyboard_hook_mode")]
+    pub rdp_keyboard_hook_mode: i32,
     pub serial_port: Option<String>,
     pub serial_baud: u32,
     pub serial_data_bits: u8,
@@ -127,6 +130,7 @@ impl Default for SessionOptions {
             rdp_width: 1280,
             rdp_height: 800,
             rdp_domain: None,
+            rdp_keyboard_hook_mode: default_rdp_keyboard_hook_mode(),
             serial_port: None,
             serial_baud: 115200,
             serial_data_bits: 8,
@@ -138,6 +142,10 @@ impl Default for SessionOptions {
             log_to_file: false,
         }
     }
+}
+
+fn default_rdp_keyboard_hook_mode() -> i32 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
