@@ -1,11 +1,15 @@
 use crate::theme::{ACCENT, AMBER, GREEN, RED, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY};
 use core_types::{
-    AuthKind, CredentialInput, CredentialMeta, ProtocolKind, ProxyType, SessionConfig,
-    SessionFolder, SessionOptions,
+    folder_full_path, is_folder_descendant, sorted_folder_paths, AuthKind, CredentialInput,
+    CredentialMeta, ProtocolKind, ProxyType, SessionConfig, SessionFolder, SessionOptions,
 };
 use eframe::egui::{self, RichText};
 use proto_legacy::SerialPortEntry;
+use std::path::PathBuf;
 use uuid::Uuid;
+use vault_store::{
+    inspect_import_file, ExportOptions, ImportConflictPolicy, ImportFileFormat,
+};
 
 // ============================================================================
 // Modal Dialog State Variants
@@ -21,6 +25,54 @@ pub enum ActiveModal {
         password: String,
         confirm: String,
     },
+    ExportModal(ExportModalState),
+    ImportModal(ImportModalState),
+}
+
+pub struct ExportModalState {
+    pub scope_folder_id: Option<String>,
+    pub include_credentials: bool,
+    pub backup_password: String,
+    pub backup_password_confirm: String,
+    pub include_tunnels: bool,
+    pub include_macros: bool,
+    pub error_msg: Option<String>,
+}
+
+impl ExportModalState {
+    pub fn new(scope_folder_id: Option<String>) -> Self {
+        Self {
+            scope_folder_id,
+            include_credentials: true,
+            backup_password: String::new(),
+            backup_password_confirm: String::new(),
+            include_tunnels: true,
+            include_macros: true,
+            error_msg: None,
+        }
+    }
+}
+
+pub struct ImportModalState {
+    pub selected_path: Option<PathBuf>,
+    pub detected: Option<ImportFileFormat>,
+    pub policy: ImportConflictPolicy,
+    pub decrypt_credentials: bool,
+    pub backup_password: String,
+    pub error_msg: Option<String>,
+}
+
+impl Default for ImportModalState {
+    fn default() -> Self {
+        Self {
+            selected_path: None,
+            detected: None,
+            policy: ImportConflictPolicy::SkipExisting,
+            decrypt_credentials: true,
+            backup_password: String::new(),
+            error_msg: None,
+        }
+    }
 }
 
 pub struct SessionFormState {
@@ -242,6 +294,15 @@ pub enum ModalOutcome {
         is_unlock: bool,
         password: String,
     },
+    RunExport {
+        options: ExportOptions,
+    },
+    RunImport {
+        path: PathBuf,
+        policy: ImportConflictPolicy,
+        backup_password: Option<String>,
+    },
+    RunImportSshConfig,
 }
 
 pub fn render_active_modal(
@@ -317,22 +378,26 @@ pub fn render_active_modal(
                     let parent_lbl = form
                         .parent_id
                         .as_deref()
-                        .and_then(|pid| folders.iter().find(|f| f.id == pid))
-                        .map(|f| format!("[群组] {}", f.name))
+                        .map(|pid| folder_full_path(pid, folders))
+                        .filter(|p| !p.is_empty())
+                        .map(|p| format!("[群组] {p}"))
                         .unwrap_or_else(|| "(顶层根目录)".to_string());
+                    let sorted_folders = sorted_folder_paths(folders);
                     egui::ComboBox::from_id_salt("folder_parent_pick")
                         .selected_text(parent_lbl)
                         .width(ui.available_width())
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut form.parent_id, None, "(顶层根目录)");
-                            for f in folders {
-                                if form.editing_id.as_deref() == Some(f.id.as_str()) {
-                                    continue;
+                            for (fid, full_path) in &sorted_folders {
+                                if let Some(eid) = form.editing_id.as_deref() {
+                                    if is_folder_descendant(fid, eid, folders) {
+                                        continue;
+                                    }
                                 }
                                 ui.selectable_value(
                                     &mut form.parent_id,
-                                    Some(f.id.clone()),
-                                    format!("[群组] {}", f.name),
+                                    Some(fid.clone()),
+                                    format!("[群组] {full_path}"),
                                 );
                             }
                         });
@@ -513,6 +578,320 @@ pub fn render_active_modal(
                     });
                 });
         }
+
+        ActiveModal::ExportModal(form) => {
+            egui::Window::new("导出会话与配置 (Export)")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .default_width(470.0)
+                .max_width(490.0)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("导出为 FerrumTerm JSON 备份文件，可在其他电脑完整还原群组层级与会话配置。")
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(8.0);
+
+                    // Scope selector (All vs specific folder subtree)
+                    ui.horizontal(|ui| {
+                        ui.label("导出范围:");
+                        let scope_lbl = form
+                            .scope_folder_id
+                            .as_deref()
+                            .map(|fid| folder_full_path(fid, folders))
+                            .filter(|p| !p.is_empty())
+                            .map(|p| format!("[群组] {p}（含子群组）"))
+                            .unwrap_or_else(|| "全部配置（所有群组、会话、隧道、宏）".to_string());
+                        let sorted = sorted_folder_paths(folders);
+                        egui::ComboBox::from_id_salt("export_scope_combo")
+                            .selected_text(scope_lbl)
+                            .width(340.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut form.scope_folder_id,
+                                    None,
+                                    "全部配置（所有群组、会话、隧道、宏）",
+                                );
+                                for (fid, full_path) in &sorted {
+                                    ui.selectable_value(
+                                        &mut form.scope_folder_id,
+                                        Some(fid.clone()),
+                                        format!("[群组] {full_path}"),
+                                    );
+                                }
+                            });
+                    });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut form.include_tunnels, "包含 SSH 隧道规则");
+                        if form.scope_folder_id.is_none() {
+                            ui.checkbox(&mut form.include_macros, "包含终端宏命令");
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    ui.checkbox(
+                        &mut form.include_credentials,
+                        RichText::new("包含密码与凭据（使用备份密码 AES-256-GCM 加密，推荐换机迁移）")
+                            .color(TEXT_PRIMARY),
+                    );
+                    if form.include_credentials {
+                        ui.add_space(4.0);
+                        egui::Grid::new("export_pw_grid")
+                            .num_columns(2)
+                            .spacing([10.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("备份密码:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut form.backup_password)
+                                        .password(true)
+                                        .hint_text("至少 4 位，用于加密导出文件中的密码/私钥口令")
+                                        .desired_width(310.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("确认密码:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut form.backup_password_confirm)
+                                        .password(true)
+                                        .hint_text("再次输入备份密码")
+                                        .desired_width(310.0),
+                                );
+                                ui.end_row();
+                            });
+                        if !form.backup_password_confirm.is_empty()
+                            && form.backup_password != form.backup_password_confirm
+                        {
+                            ui.label(RichText::new("两次输入的备份密码不一致").color(RED).size(11.5));
+                        } else {
+                            ui.label(
+                                RichText::new("✓ 密码将以 Argon2id + AES-256-GCM 密文写入 JSON，不会出现任何明文密码")
+                                    .color(GREEN)
+                                    .size(11.0),
+                            );
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("ℹ 不含任何密码或凭据，仅导出主机/群组/端口/代理结构，适合分享给团队")
+                                .color(TEXT_DIM)
+                                .size(11.0),
+                        );
+                    }
+
+                    if let Some(err) = &form.error_msg {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(err).color(RED).size(11.5));
+                    }
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let pw_ok = !form.include_credentials
+                            || (form.backup_password.len() >= 4
+                                && form.backup_password == form.backup_password_confirm);
+                        if ui
+                            .add_enabled(pw_ok, egui::Button::new("↑ 选择保存位置并导出..."))
+                            .clicked()
+                        {
+                            form.error_msg = None;
+                            outcome = ModalOutcome::RunExport {
+                                options: ExportOptions {
+                                    scope_folder_id: form.scope_folder_id.clone(),
+                                    include_tunnels: form.include_tunnels,
+                                    include_macros: form.include_macros,
+                                    credentials_password: if form.include_credentials {
+                                        Some(form.backup_password.clone())
+                                    } else {
+                                        None
+                                    },
+                                },
+                            };
+                        }
+                        if ui.button("取消").clicked() {
+                            outcome = ModalOutcome::Close;
+                        }
+                    });
+                });
+        }
+
+        ActiveModal::ImportModal(form) => {
+            egui::Window::new("导入会话与配置 (Import)")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .default_width(480.0)
+                .max_width(500.0)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("支持 FerrumTerm 备份 (.json)、第三方 INI 书签 (.mxtsessions / .ini) 以及 OpenSSH 配置。")
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        if ui.button("📂 选择导入文件 (.json / .mxtsessions / .ini)...").clicked() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter(
+                                    "FerrumTerm / INI Sessions",
+                                    &["json", "mxtsessions", "ini"],
+                                )
+                                .add_filter("All Files", &["*"])
+                                .pick_file()
+                            {
+                                match inspect_import_file(&path) {
+                                    Ok(fmt) => {
+                                        form.selected_path = Some(path);
+                                        form.detected = Some(fmt);
+                                        form.error_msg = None;
+                                    }
+                                    Err(e) => {
+                                        form.selected_path = Some(path);
+                                        form.detected = None;
+                                        form.error_msg = Some(e.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        if ui
+                            .button("一键导入 ~/.ssh/config")
+                            .on_hover_text("自动解析本机 OpenSSH 配置文件中的 SSH 主机")
+                            .clicked()
+                        {
+                            outcome = ModalOutcome::RunImportSshConfig;
+                        }
+                    });
+
+                    if let Some(path) = &form.selected_path {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!("已选文件: {}", path.display()))
+                                .size(11.0)
+                                .color(ACCENT),
+                        );
+                    }
+
+                    let mut has_enc_creds = false;
+                    if let Some(fmt) = &form.detected {
+                        ui.add_space(4.0);
+                        match fmt {
+                            ImportFileFormat::FerrumJson {
+                                version,
+                                folders,
+                                sessions,
+                                tunnels,
+                                macros,
+                                has_encrypted_credentials,
+                            } => {
+                                has_enc_creds = *has_encrypted_credentials;
+                                let cred_note = if *has_encrypted_credentials {
+                                    " · 含加密凭据"
+                                } else {
+                                    " · 不含凭据"
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "✓ FerrumTerm v{version} 备份: {folders} 个群组, {sessions} 个会话, {tunnels} 条隧道, {macros} 个宏{cred_note}"
+                                    ))
+                                    .size(11.5)
+                                    .color(GREEN),
+                                );
+                            }
+                            ImportFileFormat::MxtSessionsIni { estimated_sessions } => {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "✓ 检测到 INI 书签文件，预计包含约 {estimated_sessions} 个会话（自动保留多级嵌套群组）"
+                                    ))
+                                    .size(11.5)
+                                    .color(GREEN),
+                                );
+                            }
+                        }
+                    }
+
+                    if has_enc_creds {
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            &mut form.decrypt_credentials,
+                            "解密并还原其中的密码/凭据",
+                        );
+                        if form.decrypt_credentials {
+                            ui.horizontal(|ui| {
+                                ui.label("备份密码:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut form.backup_password)
+                                        .password(true)
+                                        .hint_text("输入导出时设置的备份密码")
+                                        .desired_width(310.0),
+                                );
+                            });
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("遇到同名同路径会话时的处理方式:").size(12.0).color(TEXT_SECONDARY));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(
+                            &mut form.policy,
+                            ImportConflictPolicy::SkipExisting,
+                            "跳过重复 (合并推荐)",
+                        );
+                        ui.selectable_value(
+                            &mut form.policy,
+                            ImportConflictPolicy::OverwriteExisting,
+                            "覆盖更新已有会话",
+                        );
+                        ui.selectable_value(
+                            &mut form.policy,
+                            ImportConflictPolicy::KeepBoth,
+                            "全部保留为新副本",
+                        );
+                    });
+
+                    if let Some(err) = &form.error_msg {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(err).color(RED).size(11.5));
+                    }
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let ready = form.selected_path.is_some()
+                            && form.detected.is_some()
+                            && (!has_enc_creds
+                                || !form.decrypt_credentials
+                                || !form.backup_password.is_empty());
+                        if ui
+                            .add_enabled(ready, egui::Button::new("↓ 开始导入"))
+                            .clicked()
+                        {
+                            if let Some(path) = form.selected_path.clone() {
+                                form.error_msg = None;
+                                outcome = ModalOutcome::RunImport {
+                                    path,
+                                    policy: form.policy,
+                                    backup_password: if has_enc_creds && form.decrypt_credentials {
+                                        Some(form.backup_password.clone())
+                                    } else {
+                                        None
+                                    },
+                                };
+                            }
+                        }
+                        if ui.button("取消").clicked() {
+                            outcome = ModalOutcome::Close;
+                        }
+                    });
+                });
+        }
     }
 
     outcome
@@ -562,19 +941,21 @@ fn render_session_form(
             let folder_lbl = form
                 .folder_id
                 .as_deref()
-                .and_then(|fid| folders.iter().find(|f| f.id == fid))
-                .map(|f| format!("[群组] {}", f.name))
+                .map(|fid| folder_full_path(fid, folders))
+                .filter(|p| !p.is_empty())
+                .map(|p| format!("[群组] {p}"))
                 .unwrap_or_else(|| "(根目录 / 未分组)".to_string());
+            let sorted_folders = sorted_folder_paths(folders);
             egui::ComboBox::from_id_salt("sess_folder_combo")
                 .selected_text(folder_lbl)
                 .width(360.0)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut form.folder_id, None, "(根目录 / 未分组)");
-                    for f in folders {
+                    for (fid, full_path) in &sorted_folders {
                         ui.selectable_value(
                             &mut form.folder_id,
-                            Some(f.id.clone()),
-                            format!("[群组] {}", f.name),
+                            Some(fid.clone()),
+                            format!("[群组] {full_path}"),
                         );
                     }
                 });

@@ -17,8 +17,8 @@ use eframe::egui::{
 };
 use editor_view::EditorAction;
 use modals::{
-    ActiveModal, FolderFormState, ModalOutcome, RdpPasswordFormState, SessionFormState,
-    SftpInputModalState, SftpPromptKind,
+    ActiveModal, ExportModalState, FolderFormState, ImportModalState, ModalOutcome,
+    RdpPasswordFormState, SessionFormState, SftpInputModalState, SftpPromptKind,
 };
 use rdp_view::{NativeRdpPlacement, RdpToolbarAction};
 use session_mgr::{
@@ -592,36 +592,15 @@ impl FerrumTermApp {
                     }
                 }
                 SidebarAction::ImportSessionsFromFile => {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("FerrumTerm / INI Sessions", &["json", "mxtsessions"])
-                        .pick_file()
-                    {
-                        match self.mgr.import_sessions_file(&path) {
-                            Ok((fc, sc)) => {
-                                self.reload_catalog();
-                                self.push_toast(
-                                    ToastLevel::Success,
-                                    format!("成功导入 {fc} 个群组与 {sc} 个会话"),
-                                );
-                            }
-                            Err(e) => self.push_toast(ToastLevel::Error, format!("导入失败: {e}")),
-                        }
-                    }
+                    self.modal = Some(ActiveModal::ImportModal(ImportModalState::default()));
                 }
                 SidebarAction::ExportAllSessionsToFile => {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_file_name("ferrumterm-sessions.json")
-                        .add_filter("FerrumTerm JSON", &["json"])
-                        .save_file()
-                    {
-                        match self.mgr.export_sessions_json(&path) {
-                            Ok(cnt) => self.push_toast(
-                                ToastLevel::Success,
-                                format!("已导出 {cnt} 个会话到 {}", path.display()),
-                            ),
-                            Err(e) => self.push_toast(ToastLevel::Error, format!("导出失败: {e}")),
-                        }
-                    }
+                    self.modal = Some(ActiveModal::ExportModal(ExportModalState::new(None)));
+                }
+                SidebarAction::ExportFolderToFile(folder_id) => {
+                    self.modal = Some(ActiveModal::ExportModal(ExportModalState::new(Some(
+                        folder_id,
+                    ))));
                 }
                 SidebarAction::ImportSshConfig => match self.mgr.vault.import_ssh_config(None) {
                     Ok(list) => {
@@ -734,7 +713,7 @@ impl FerrumTermApp {
         }
     }
 
-    fn handle_modal_outcome(&mut self, outcome: ModalOutcome) {
+    fn handle_modal_outcome(&mut self, outcome: ModalOutcome, mut active_modal: ActiveModal) {
         match outcome {
             ModalOutcome::None => {}
             ModalOutcome::Close => {
@@ -886,9 +865,13 @@ impl FerrumTermApp {
                             self.push_toast(ToastLevel::Success, "凭证保险库已解锁");
                         }
                         Ok(false) => {
+                            self.modal = Some(active_modal);
                             self.push_toast(ToastLevel::Error, "主密码错误，请重试");
                         }
-                        Err(e) => self.push_toast(ToastLevel::Error, format!("解锁失败: {e}")),
+                        Err(e) => {
+                            self.modal = Some(active_modal);
+                            self.push_toast(ToastLevel::Error, format!("解锁失败: {e}"));
+                        }
                     }
                 } else {
                     match self.mgr.vault.set_master_password(&password) {
@@ -896,10 +879,114 @@ impl FerrumTermApp {
                             self.modal = None;
                             self.push_toast(ToastLevel::Success, "保险库主密码已启用 (Argon2id)");
                         }
-                        Err(e) => self.push_toast(ToastLevel::Error, format!("设置失败: {e}")),
+                        Err(e) => {
+                            self.modal = Some(active_modal);
+                            self.push_toast(ToastLevel::Error, format!("设置失败: {e}"));
+                        }
                     }
                 }
             }
+            ModalOutcome::RunExport { options } => {
+                let default_name = format!(
+                    "ferrumterm-backup-{}.json",
+                    chrono::Local::now().format("%Y%m%d")
+                );
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(&default_name)
+                    .add_filter("FerrumTerm Backup JSON", &["json"])
+                    .save_file()
+                {
+                    match self.mgr.vault.export_bundle_to_file(&path, &options) {
+                        Ok(s) => {
+                            self.modal = None;
+                            let cred_part = if s.credentials > 0 {
+                                format!("、{} 条加密凭据", s.credentials)
+                            } else {
+                                String::new()
+                            };
+                            self.push_toast(
+                                ToastLevel::Success,
+                                format!(
+                                    "导出成功：{} 个群组、{} 个会话{cred_part} -> {}",
+                                    s.folders,
+                                    s.sessions,
+                                    path.display()
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            if let ActiveModal::ExportModal(ref mut form) = active_modal {
+                                form.error_msg = Some(format!("导出失败: {e}"));
+                            }
+                            self.modal = Some(active_modal);
+                        }
+                    }
+                } else {
+                    // User cancelled the Save dialog -> keep modal open with their settings
+                    self.modal = Some(active_modal);
+                }
+            }
+            ModalOutcome::RunImport {
+                path,
+                policy,
+                backup_password,
+            } => {
+                match self.mgr.vault.import_from_file(
+                    &path,
+                    policy,
+                    backup_password.as_deref(),
+                ) {
+                    Ok(s) => {
+                        self.modal = None;
+                        self.reload_catalog();
+                        let mut parts = vec![
+                            format!("新增 {} 个群组", s.folders_created),
+                            format!("导入 {} 个会话", s.sessions_imported),
+                        ];
+                        if s.sessions_updated > 0 {
+                            parts.push(format!("更新 {} 个", s.sessions_updated));
+                        }
+                        if s.sessions_skipped > 0 {
+                            parts.push(format!("跳过重复 {} 个", s.sessions_skipped));
+                        }
+                        if s.credentials_imported > 0 {
+                            parts.push(format!("还原 {} 条凭据", s.credentials_imported));
+                        }
+                        if s.tunnels_imported > 0 {
+                            parts.push(format!("{} 条隧道", s.tunnels_imported));
+                        }
+                        if s.macros_imported > 0 {
+                            parts.push(format!("{} 个宏", s.macros_imported));
+                        }
+                        self.push_toast(
+                            ToastLevel::Success,
+                            format!("导入完成：{}", parts.join("，")),
+                        );
+                    }
+                    Err(e) => {
+                        if let ActiveModal::ImportModal(ref mut form) = active_modal {
+                            form.error_msg = Some(format!("{e}"));
+                        }
+                        self.modal = Some(active_modal);
+                    }
+                }
+            }
+            ModalOutcome::RunImportSshConfig => match self.mgr.vault.import_ssh_config(None) {
+                Ok(list) => {
+                    self.modal = None;
+                    self.reload_catalog();
+                    self.push_toast(
+                        ToastLevel::Success,
+                        format!("从 ~/.ssh/config 导入了 {} 个 SSH 主机", list.len()),
+                    );
+                }
+                Err(e) => {
+                    if let ActiveModal::ImportModal(ref mut form) = active_modal {
+                        form.error_msg = Some(format!("导入 ~/.ssh/config 失败: {e}"));
+                    }
+                    self.modal = Some(active_modal);
+                }
+            },
         }
     }
 
@@ -1194,7 +1281,20 @@ impl FerrumTermApp {
                             });
                     });
 
-                ui.add_space(20.0);
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    let btn_w = 240.0;
+                    let pad = ((ui.available_width() - btn_w) * 0.5).max(8.0);
+                    ui.add_space(pad);
+                    if ui.button("↓ 导入会话与备份").clicked() {
+                        self.modal = Some(ActiveModal::ImportModal(ImportModalState::default()));
+                    }
+                    ui.add_space(8.0);
+                    if ui.button("↑ 导出配置备份").clicked() {
+                        self.modal = Some(ActiveModal::ExportModal(ExportModalState::new(None)));
+                    }
+                });
+                ui.add_space(12.0);
                 ui.label(
                     RichText::new("提示：在左侧「主机与群组」空白处或群组/主机上点击鼠标右键，可体验 专业树状原生右键菜单")
                         .size(12.0)
@@ -1531,6 +1631,16 @@ impl eframe::App for FerrumTermApp {
                                         self.push_toast(ToastLevel::Info, "凭据已删除");
                                     }
                                 }
+                                ToolboxAction::OpenExportModal => {
+                                    self.modal = Some(ActiveModal::ExportModal(
+                                        ExportModalState::new(None),
+                                    ));
+                                }
+                                ToolboxAction::OpenImportModal => {
+                                    self.modal = Some(ActiveModal::ImportModal(
+                                        ImportModalState::default(),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1833,7 +1943,7 @@ impl eframe::App for FerrumTermApp {
                     self.modal = Some(modal);
                 }
                 other => {
-                    self.handle_modal_outcome(other);
+                    self.handle_modal_outcome(other, modal);
                 }
             }
         }

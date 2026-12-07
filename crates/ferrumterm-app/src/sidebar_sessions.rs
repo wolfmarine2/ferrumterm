@@ -1,5 +1,5 @@
 use crate::theme::{self, ACCENT, BG_ACTIVE_ROW, GREEN, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY};
-use core_types::{LocalShellProfile, SessionConfig, SessionFolder};
+use core_types::{folder_full_path, sorted_folder_paths, LocalShellProfile, SessionConfig, SessionFolder};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
 
@@ -16,6 +16,7 @@ pub enum SidebarAction {
     DeleteFolder(String),
     ImportSessionsFromFile,
     ExportAllSessionsToFile,
+    ExportFolderToFile(String),
     ImportSshConfig,
 }
 
@@ -59,24 +60,44 @@ pub fn render_sessions_sidebar(
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .small_button("+ 群组")
-                .on_hover_text("新建主机群组 (也可以在下方空白处点右键)")
+                .small_button("↑ 导出")
+                .on_hover_text("导出会话、群组、隧道、宏及可选加密凭据到备份文件")
                 .clicked()
             {
-                actions.push(SidebarAction::NewFolder {
-                    parent_id: state.selected_folder_id.clone(),
-                });
+                actions.push(SidebarAction::ExportAllSessionsToFile);
             }
             if ui
-                .small_button("+ 会话")
-                .on_hover_text("新建远程会话 (SSH / RDP / VNC / Telnet / Serial)")
+                .small_button("↓ 导入")
+                .on_hover_text("从备份文件 (.json / .mxtsessions / .ini) 或 ~/.ssh/config 导入会话")
                 .clicked()
             {
-                actions.push(SidebarAction::NewSession {
-                    folder_id: state.selected_folder_id.clone(),
-                });
+                actions.push(SidebarAction::ImportSessionsFromFile);
             }
         });
+    });
+
+    ui.add_space(3.0);
+
+    // Quick create bar: + 会话 / + 群组
+    ui.horizontal(|ui| {
+        if ui
+            .small_button("＋ 会话")
+            .on_hover_text("新建远程会话 (SSH / RDP / VNC / Telnet / Serial)")
+            .clicked()
+        {
+            actions.push(SidebarAction::NewSession {
+                folder_id: state.selected_folder_id.clone(),
+            });
+        }
+        if ui
+            .small_button("＋ 群组")
+            .on_hover_text("新建主机群组 (也可以在下方空白处点右键)")
+            .clicked()
+        {
+            actions.push(SidebarAction::NewFolder {
+                parent_id: state.selected_folder_id.clone(),
+            });
+        }
     });
 
     ui.add_space(4.0);
@@ -386,7 +407,7 @@ fn render_folder_node(
     resp.context_menu(|ui| {
         ui.set_min_width(195.0);
         ui.label(
-            RichText::new(format!("群组: {}", folder.name))
+            RichText::new(format!("群组: {}", folder_full_path(&folder.id, all_folders)))
                 .size(11.0)
                 .color(TEXT_DIM),
         );
@@ -404,7 +425,11 @@ fn render_folder_node(
             ui.close();
         }
         ui.separator();
-        if ui.button("✎  重命名群组").clicked() {
+        if ui.button("↑  导出此群组...").clicked() {
+            actions.push(SidebarAction::ExportFolderToFile(folder.id.clone()));
+            ui.close();
+        }
+        if ui.button("✎  重命名 / 调整群组").clicked() {
             actions.push(SidebarAction::RenameFolder(folder.clone()));
             ui.close();
         }
@@ -555,12 +580,15 @@ fn render_session_row(
             }
             if !all_folders.is_empty() {
                 ui.separator();
-                for f in all_folders {
-                    let is_cur = sess.folder_id.as_deref() == Some(f.id.as_str());
-                    if ui.selectable_label(is_cur, format!("[群组] {}", f.name)).clicked() {
+                for (fid, full_path) in sorted_folder_paths(all_folders) {
+                    let is_cur = sess.folder_id.as_deref() == Some(fid.as_str());
+                    if ui
+                        .selectable_label(is_cur, format!("[群组] {full_path}"))
+                        .clicked()
+                    {
                         actions.push(SidebarAction::MoveSession {
                             session_id: sess.id.clone(),
-                            folder_id: Some(f.id.clone()),
+                            folder_id: Some(fid),
                         });
                         ui.close();
                     }

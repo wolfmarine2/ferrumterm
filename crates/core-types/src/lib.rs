@@ -424,3 +424,152 @@ pub fn encode_gfx_rect(
     buf.extend_from_slice(rgba);
     buf
 }
+
+/// Computes the full hierarchical path for a folder (e.g. `"公司 / wireguard"`),
+/// walking `parent_id` links safely with cycle protection.
+pub fn folder_full_path(folder_id: &str, folders: &[SessionFolder]) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    let mut visited: Vec<&str> = Vec::new();
+    let mut cur = Some(folder_id);
+    while let Some(id) = cur {
+        if visited.contains(&id) {
+            break;
+        }
+        visited.push(id);
+        if let Some(f) = folders.iter().find(|x| x.id == id) {
+            segments.push(f.name.as_str());
+            cur = f.parent_id.as_deref();
+        } else {
+            break;
+        }
+    }
+    segments.reverse();
+    segments.join(" / ")
+}
+
+/// Returns `(folder_id, full_path)` pairs sorted hierarchically in tree order
+/// (respecting `sort_order`, then case-insensitive name at each level), so sibling
+/// and child folders stay cleanly grouped (e.g. `公司`, `公司 / wireguard`, `公司 / 本地`, `私人`, `私人 / wireguard`).
+pub fn sorted_folder_paths(folders: &[SessionFolder]) -> Vec<(String, String)> {
+    let id_set: std::collections::HashSet<&str> = folders.iter().map(|f| f.id.as_str()).collect();
+    let mut children: std::collections::HashMap<Option<&str>, Vec<&SessionFolder>> =
+        std::collections::HashMap::new();
+    for f in folders {
+        let pid = f
+            .parent_id
+            .as_deref()
+            .filter(|p| id_set.contains(p) && *p != f.id.as_str());
+        children.entry(pid).or_default().push(f);
+    }
+    for list in children.values_mut() {
+        list.sort_by(|a, b| {
+            a.sort_order
+                .cmp(&b.sort_order)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    fn dfs<'a>(
+        parent: Option<&'a str>,
+        prefix: &str,
+        children: &std::collections::HashMap<Option<&'a str>, Vec<&'a SessionFolder>>,
+        visited: &mut std::collections::HashSet<&'a str>,
+        out: &mut Vec<(String, String)>,
+    ) {
+        if let Some(list) = children.get(&parent) {
+            for f in list {
+                if !visited.insert(f.id.as_str()) {
+                    continue;
+                }
+                let path = if prefix.is_empty() {
+                    f.name.clone()
+                } else {
+                    format!("{prefix} / {}", f.name)
+                };
+                out.push((f.id.clone(), path.clone()));
+                dfs(Some(f.id.as_str()), &path, children, visited, out);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(folders.len());
+    let mut visited = std::collections::HashSet::new();
+    dfs(None, "", &children, &mut visited, &mut out);
+    // Append any unreachable cycle nodes as fallback so nothing is ever lost
+    for f in folders {
+        if visited.insert(f.id.as_str()) {
+            out.push((f.id.clone(), folder_full_path(&f.id, folders)));
+        }
+    }
+    out
+}
+
+/// Returns true if `candidate_id` is equal to `ancestor_id` or is a descendant of `ancestor_id`.
+pub fn is_folder_descendant(
+    candidate_id: &str,
+    ancestor_id: &str,
+    folders: &[SessionFolder],
+) -> bool {
+    let mut visited: Vec<&str> = Vec::new();
+    let mut cur = Some(candidate_id);
+    while let Some(id) = cur {
+        if id == ancestor_id {
+            return true;
+        }
+        if visited.contains(&id) {
+            break;
+        }
+        visited.push(id);
+        cur = folders
+            .iter()
+            .find(|f| f.id == id)
+            .and_then(|f| f.parent_id.as_deref());
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_folder(id: &str, parent: Option<&str>, name: &str) -> SessionFolder {
+        SessionFolder {
+            id: id.to_string(),
+            parent_id: parent.map(|s| s.to_string()),
+            name: name.to_string(),
+            icon: None,
+            sort_order: 0,
+        }
+    }
+
+    #[test]
+    fn folder_paths_disambiguate_same_name_nested_groups() {
+        let folders = vec![
+            mk_folder("f_priv", None, "私人"),
+            mk_folder("f_corp", None, "公司"),
+            mk_folder("f_corp_wg", Some("f_corp"), "wireguard"),
+            mk_folder("f_priv_wg", Some("f_priv"), "wireguard"),
+            mk_folder("f_corp_loc", Some("f_corp"), "本地"),
+            mk_folder("f_priv_loc", Some("f_priv"), "本地"),
+        ];
+        assert_eq!(folder_full_path("f_corp_wg", &folders), "公司 / wireguard");
+        assert_eq!(folder_full_path("f_priv_wg", &folders), "私人 / wireguard");
+        assert!(is_folder_descendant("f_corp_wg", "f_corp", &folders));
+        assert!(!is_folder_descendant("f_priv_wg", "f_corp", &folders));
+
+        let sorted = sorted_folder_paths(&folders);
+        let paths: Vec<&str> = sorted.iter().map(|(_, p)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "公司",
+                "公司 / wireguard",
+                "公司 / 本地",
+                "私人",
+                "私人 / wireguard",
+                "私人 / 本地",
+            ]
+        );
+    }
+}

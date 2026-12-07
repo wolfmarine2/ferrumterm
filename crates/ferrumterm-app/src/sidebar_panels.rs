@@ -659,6 +659,8 @@ impl Default for ToolboxPanelState {
 pub enum ToolboxAction {
     OpenMasterPasswordModal { is_unlock: bool },
     DeleteCredential(String),
+    OpenExportModal,
+    OpenImportModal,
 }
 
 pub fn render_toolbox_panel(
@@ -702,6 +704,23 @@ pub fn render_toolbox_panel(
                                 mgr.vault.lock();
                                 mgr.emit_toast(ToastLevel::Info, "凭证保险库已锁定");
                             }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button("↑ 导出配置备份")
+                            .on_hover_text("导出群组、会话、隧道、宏及可选加密凭据 (.json)")
+                            .clicked()
+                        {
+                            action = Some(ToolboxAction::OpenExportModal);
+                        }
+                        if ui
+                            .small_button("↓ 导入配置备份")
+                            .on_hover_text("从 .json / .mxtsessions / .ini / ~/.ssh/config 导入")
+                            .clicked()
+                        {
+                            action = Some(ToolboxAction::OpenImportModal);
                         }
                     });
                     if !credentials.is_empty() {

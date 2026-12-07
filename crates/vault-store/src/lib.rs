@@ -16,6 +16,9 @@ use std::sync::Mutex;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod backup;
+pub use backup::*;
+
 pub struct VaultStore {
     conn: Mutex<Connection>,
     data_dir: PathBuf,

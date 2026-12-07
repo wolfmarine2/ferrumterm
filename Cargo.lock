@@ -5760,6 +5760,7 @@ dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
  "argon2",
+ "base64 0.22.1",
  "chrono",
  "core-types",
  "dirs",

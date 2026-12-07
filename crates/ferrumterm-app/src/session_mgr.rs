@@ -1,8 +1,8 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use core_types::{
     AuthKind, CredentialInput, CredentialMeta, LocalShellProfile, MacroDef, MacroStep,
     ProtocolKind, RemoteFileEntry, RemoteSystemMetrics, SessionConfig,
-    SessionFolder, SessionOptions, SessionStatus, TunnelRule, TunnelRuntimeStatus, VaultStatus,
+    SessionOptions, SessionStatus, TunnelRule, TunnelRuntimeStatus, VaultStatus,
 };
 use eframe::egui;
 use net_tools::{
@@ -13,7 +13,6 @@ use proto_legacy::{GfxRectUpdate, SerialSessionHandle, TelnetSessionHandle, VncI
 use proto_pty::{discover_local_shells, PtySessionHandle};
 use proto_rdp::{RdpInputCmd, RdpSessionHandle};
 use proto_ssh::{SshConnectTarget, SshSessionHandle, SshTunnelHandle};
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
@@ -23,14 +22,6 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc as tokio_mpsc, RwLock};
 use uuid::Uuid;
 use vault_store::VaultStore;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionsBundle {
-    pub format: String,
-    pub version: u32,
-    pub folders: Vec<SessionFolder>,
-    pub sessions: Vec<SessionConfig>,
-}
 
 pub enum SessionBackend {
     Connecting,
@@ -1732,201 +1723,6 @@ impl SessionManager {
         sess.credential_id = Some(cred.id);
         self.vault.save_session(sess)?;
         Ok(())
-    }
-
-    // --- Export / Import Sessions (FerrumTerm JSON & FerrumTerm .mxtsessions INI) ---
-
-    pub fn export_sessions_json(&self, path: &Path) -> Result<usize> {
-        let folders = self.vault.list_folders()?;
-        let sessions = self.vault.list_sessions()?;
-        let count = sessions.len();
-        let bundle = SessionsBundle {
-            format: "ferrumterm-sessions".to_string(),
-            version: 1,
-            folders,
-            sessions,
-        };
-        let json = serde_json::to_string_pretty(&bundle)?;
-        std::fs::write(path, json)?;
-        Ok(count)
-    }
-
-    pub fn import_sessions_file(&self, path: &Path) -> Result<(usize, usize)> {
-        let raw = std::fs::read_to_string(path)?;
-        // 1. Try JSON bundle
-        if let Ok(bundle) = serde_json::from_str::<SessionsBundle>(&raw) {
-            let mut folder_id_map: HashMap<String, String> = HashMap::new();
-            let existing_folders = self.vault.list_folders().unwrap_or_default();
-            let mut imported_folders = 0usize;
-
-            // Two passes to resolve parent_id cleanly
-            for f in &bundle.folders {
-                if let Some(ex) = existing_folders
-                    .iter()
-                    .find(|ef| ef.name == f.name && ef.parent_id == f.parent_id)
-                {
-                    folder_id_map.insert(f.id.clone(), ex.id.clone());
-                } else {
-                    let mut nf = f.clone();
-                    nf.id = String::new();
-                    nf.parent_id = None;
-                    let saved = self.vault.save_folder(nf)?;
-                    folder_id_map.insert(f.id.clone(), saved.id);
-                    imported_folders += 1;
-                }
-            }
-            for f in &bundle.folders {
-                if let (Some(new_id), Some(old_pid)) = (folder_id_map.get(&f.id), &f.parent_id) {
-                    if let Some(new_pid) = folder_id_map.get(old_pid) {
-                        let mut nf = f.clone();
-                        nf.id = new_id.clone();
-                        nf.parent_id = Some(new_pid.clone());
-                        let _ = self.vault.save_folder(nf);
-                    }
-                }
-            }
-
-            let mut imported_sessions = 0usize;
-            for s in bundle.sessions {
-                let mut ns = s;
-                ns.id = String::new();
-                ns.credential_id = None;
-                ns.options.proxy_credential_id = None;
-                ns.folder_id = ns
-                    .folder_id
-                    .and_then(|fid| folder_id_map.get(&fid).cloned());
-                self.vault.save_session(ns)?;
-                imported_sessions += 1;
-            }
-            return Ok((imported_folders, imported_sessions));
-        }
-
-        // 2. Fallback: FerrumTerm .mxtsessions INI parser!
-        if raw.contains("[Bookmarks") {
-            return self.import_mxtsessions_ini(&raw);
-        }
-
-        Err(anyhow!(
-            "不支持的文件格式，请选择 FerrumTerm (.json) 或 INI 书签 (.ini / .mxtsessions) 文件"
-        ))
-    }
-
-    fn import_mxtsessions_ini(&self, raw: &str) -> Result<(usize, usize)> {
-        let mut current_folder_id: Option<String> = None;
-        let mut folder_cache: HashMap<String, String> = self
-            .vault
-            .list_folders()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|f| (f.name.clone(), f.id))
-            .collect();
-        let mut imported_folders = 0usize;
-        let mut imported_sessions = 0usize;
-
-        for line in raw.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
-                continue;
-            }
-            if line.starts_with('[') && line.ends_with(']') {
-                current_folder_id = None;
-                continue;
-            }
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
-            let key = k.trim();
-            let val = v.trim();
-
-            if key.eq_ignore_ascii_case("SubRep") {
-                if !val.is_empty() {
-                    let mut parent_id: Option<String> = None;
-                    for seg in val.split('\\').filter(|s| !s.is_empty()) {
-                        let cache_key = match &parent_id {
-                            Some(pid) => format!("{pid}/{seg}"),
-                            None => seg.to_string(),
-                        };
-                        if let Some(existing_id) = folder_cache.get(&cache_key).cloned() {
-                            parent_id = Some(existing_id);
-                        } else if let Some(existing_id) = folder_cache.get(seg).cloned() {
-                            parent_id = Some(existing_id);
-                        } else {
-                            let saved = self.vault.save_folder(SessionFolder {
-                                id: String::new(),
-                                parent_id: parent_id.clone(),
-                                name: seg.to_string(),
-                                icon: None,
-                                sort_order: 0,
-                            })?;
-                            folder_cache.insert(cache_key, saved.id.clone());
-                            parent_id = Some(saved.id);
-                            imported_folders += 1;
-                        }
-                    }
-                    current_folder_id = parent_id;
-                }
-                continue;
-            }
-            if key.eq_ignore_ascii_case("ImgNum") {
-                continue;
-            }
-
-            // FerrumTerm session format: Name=#Icon#ProtoNum%Host%Port%User%...
-            if let Some(rest) = val.strip_prefix('#') {
-                if let Some((_, payload)) = rest.split_once('#') {
-                    let fields: Vec<&str> = payload.split('%').collect();
-                    if fields.len() >= 3 {
-                        let proto_code = fields[0];
-                        let host = fields.get(1).copied().unwrap_or("").trim();
-                        if host.is_empty() {
-                            continue;
-                        }
-                        let (protocol, default_port) = match proto_code {
-                            "0" => (ProtocolKind::Ssh, 22u16),
-                            "1" => (ProtocolKind::Telnet, 23u16),
-                            "4" => (ProtocolKind::Rdp, 3389u16),
-                            "5" => (ProtocolKind::Vnc, 5900u16),
-                            "7" => (ProtocolKind::Sftp, 22u16),
-                            "8" => (ProtocolKind::Serial, 0u16),
-                            _ => continue,
-                        };
-                        let port = fields
-                            .get(2)
-                            .and_then(|p| p.parse::<u16>().ok())
-                            .filter(|&p| p > 0)
-                            .unwrap_or(default_port);
-                        let user = fields
-                            .get(3)
-                            .copied()
-                            .map(|u| u.trim())
-                            .filter(|u| !u.is_empty())
-                            .map(|u| u.to_string());
-
-                        let mut opts = SessionOptions::default();
-                        if protocol == ProtocolKind::Rdp {
-                            opts.rdp_engine = "native_embed".to_string();
-                        }
-                        self.vault.save_session(SessionConfig {
-                            id: String::new(),
-                            folder_id: current_folder_id.clone(),
-                            name: key.to_string(),
-                            protocol,
-                            host: host.to_string(),
-                            port,
-                            username: user,
-                            credential_id: None,
-                            jump_host_id: None,
-                            startup_macro_id: None,
-                            options: opts,
-                            last_connected_at: None,
-                        })?;
-                        imported_sessions += 1;
-                    }
-                }
-            }
-        }
-
-        Ok((imported_folders, imported_sessions))
     }
 
     pub fn shutdown_all(&mut self, tabs: &[RuntimeTab]) {
