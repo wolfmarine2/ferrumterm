@@ -11,6 +11,7 @@ All notable changes to **FerrumTerm** are documented in this file.
   - Added full ActiveX OLE message-loop pre-translation (`IOleInPlaceActiveObject::TranslateAccelerator` via `winit`'s `with_msg_hook`, strictly distinguishing `S_OK` vs `S_FALSE`), `WM_ACTIVATE` -> `OnFrameWindowActivate`, `WS_EX_CONTROLPARENT` / `WS_TABSTOP` / `WM_GETDLGCODE(DLGC_WANTALLKEYS)`, automatic focus handoff to `IHWindowClass` after connection, and `F11` focus guard when RDP is active.
   - Upgraded native ActiveX ProgID preference to Windows 11 native `MsTscAx.MsTscAx.12` with `AcceleratorPassthrough` and `EnableWindowsKey` enabled.
   - Added complete `Shift` / `Ctrl` / `Alt` / `Win` modifier key press/release synchronization for pure-Rust `IronRDP` and `VNC` engines.
+- **Modal & Main-Window Keyboard Focus Return**: Restored Win32 keyboard focus to `main_hwnd` whenever clicking the egui surface, opening modals/popups (`新建远程会话` etc.), or hiding/closing an embedded RDP tab, preventing `GetFocus() == NULL` from blocking text input.
 
 ### Added
 - **RDP Modifier Reset (`重置按键`)**: Automatically releases stuck remote modifier keys (`Shift`/`Ctrl`/`Alt`/`Win`) via `IMsRdpClientNonScriptable::SendKeys` on window deactivation, plus one-click reset buttons in both the embedded RDP toolbar and fullscreen top bar.
