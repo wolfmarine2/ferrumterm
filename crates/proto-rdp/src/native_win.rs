@@ -38,19 +38,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetActiveWindow, Set
 use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_REMOVE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows,
-    GetClientRect, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsChild, IsZoomed,
-    MoveWindow, PostMessageW, RegisterClassW, SetForegroundWindow, SetParent, SetWindowLongPtrW,
-    SetWindowPlacement, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, DLGC_WANTALLKEYS,
-    GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GWLP_WNDPROC, HWND_TOP, MA_ACTIVATE, MSG,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, WA_ACTIVE, WA_INACTIVE,
-    WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    IsChild, IsZoomed, MoveWindow, PostMessageW, RegisterClassW, SetForegroundWindow, SetParent,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+    DLGC_WANTALLKEYS, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GWLP_WNDPROC, HWND_TOP, MA_ACTIVATE,
+    MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, WA_ACTIVE,
+    WA_INACTIVE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETDLGCODE, WM_KEYFIRST, WM_KEYLAST, WM_LBUTTONDOWN,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETFOCUS, WM_SIZE, WNDCLASSW, WNDPROC,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT,
-    WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME,
-    WS_VISIBLE,
+    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SETFOCUS,
+    WM_SIZE, WNDCLASSW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE,
+    WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows_core::{BSTR, GUID, HRESULT, IUnknown, Interface, PCWSTR};
 
@@ -1187,6 +1187,42 @@ pub fn focus_rdp_if_connected_on_ui_thread(runtime_id: Uuid) {
     }
 }
 
+/// Deactivates OLE frame activation on any embedded RDP controls hosted inside `main_hwnd`
+/// (without touching detached/fullscreen windows) before transferring Win32 focus back to egui.
+unsafe fn deactivate_embedded_rdp_on_main(main_hwnd: HWND) {
+    let embedded: Vec<IOleInPlaceActiveObject> = INSTANCES.with(|cell| {
+        cell.borrow()
+            .values()
+            .filter(|i| {
+                i.main_hwnd == main_hwnd
+                    && i.detached_hwnd.is_none()
+                    && i.fullscreen_hwnd.is_none()
+            })
+            .filter_map(|i| i.ipao.clone())
+            .collect()
+    });
+    for ipao in embedded {
+        let _ = ipao.OnFrameWindowActivate(false);
+    }
+}
+
+/// Ensures the main winit/egui HWND holds Win32 keyboard focus whenever it is the active
+/// foreground window (e.g. when a modal dialog or context menu opens, or when hiding RDP).
+/// Without this, hiding a focused `IHWindowClass` child leaves `GetFocus() == NULL` and
+/// `winit 0.30`'s `WM_LBUTTONDOWN` never calls `SetFocus(main_hwnd)`, blocking all egui typing.
+pub fn focus_main_window_on_ui_thread(main_hwnd_raw: isize) {
+    if main_hwnd_raw == 0 {
+        return;
+    }
+    let main_hwnd = HWND(main_hwnd_raw as *mut c_void);
+    unsafe {
+        if GetForegroundWindow() == main_hwnd && GetFocus() != main_hwnd {
+            deactivate_embedded_rdp_on_main(main_hwnd);
+            let _ = SetFocus(Some(main_hwnd));
+        }
+    }
+}
+
 /// Returns true if the current Win32 keyboard focus belongs to any embedded RDP child HWND.
 pub fn is_rdp_focused() -> bool {
     unsafe {
@@ -1513,13 +1549,32 @@ pub fn set_viewport_on_ui_thread(
     _scroll_x: i32,
     _scroll_y: i32,
 ) {
-    INSTANCES.with(|cell| {
+    enum ViewportAction {
+        Noop,
+        Hide {
+            main_hwnd: HWND,
+            clip_hwnd: HWND,
+            ipao: Option<IOleInPlaceActiveObject>,
+        },
+        Show {
+            clip_hwnd: HWND,
+            ax_hwnd: HWND,
+            ipao: Option<IOleInPlaceActiveObject>,
+            was_visible: bool,
+            target_x: i32,
+            target_y: i32,
+            w: i32,
+            h: i32,
+        },
+    }
+
+    let action = INSTANCES.with(|cell| {
         let mut map = cell.borrow_mut();
         let Some(inst) = map.get_mut(&runtime_id) else {
-            return;
+            return ViewportAction::Noop;
         };
         if inst.detached_hwnd.is_some() || inst.fullscreen_hwnd.is_some() {
-            return;
+            return ViewportAction::Noop;
         }
         let target_x = x.max(0);
         let target_y = y.max(0);
@@ -1536,48 +1591,96 @@ pub fn set_viewport_on_ui_thread(
                     ensure_clip_ime_not_wiped(inst.clip_hwnd);
                 }
             }
-            return;
+            return ViewportAction::Noop;
         }
         let was_visible = inst.last_placed.map(|p| p.4).unwrap_or(false);
         inst.last_placed = Some(next_state);
 
-        unsafe {
-            if !target_vis {
-                let _ = ShowWindow(inst.clip_hwnd, SW_HIDE);
-                return;
-            }
-            inst.last_view_w = w as u32;
-            inst.last_view_h = h as u32;
-            inst.zoom_percent = zoom_percent.clamp(50, 250);
-            ensure_clip_ime_not_wiped(inst.clip_hwnd);
+        if !target_vis {
+            return ViewportAction::Hide {
+                main_hwnd: inst.main_hwnd,
+                clip_hwnd: inst.clip_hwnd,
+                ipao: inst.ipao.clone(),
+            };
+        }
 
-            if !was_visible {
-                let _ = SetWindowPos(
-                    inst.clip_hwnd,
-                    Some(HWND_TOP),
-                    target_x,
-                    target_y,
-                    w,
-                    h,
-                    SWP_SHOWWINDOW | SWP_NOACTIVATE,
-                );
-                if let Some(ref ipao) = inst.ipao {
-                    let _ = ipao.OnFrameWindowActivate(true);
-                }
-            } else {
-                let _ = SetWindowPos(
-                    inst.clip_hwnd,
-                    None,
-                    target_x,
-                    target_y,
-                    w,
-                    h,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
-            let _ = MoveWindow(inst.ax_hwnd, 0, 0, w.max(64), h.max(64), true);
+        inst.last_view_w = w as u32;
+        inst.last_view_h = h as u32;
+        inst.zoom_percent = zoom_percent.clamp(50, 250);
+        ViewportAction::Show {
+            clip_hwnd: inst.clip_hwnd,
+            ax_hwnd: inst.ax_hwnd,
+            ipao: inst.ipao.clone(),
+            was_visible,
+            target_x,
+            target_y,
+            w,
+            h,
         }
     });
+
+    unsafe {
+        match action {
+            ViewportAction::Noop => {}
+            ViewportAction::Hide {
+                main_hwnd,
+                clip_hwnd,
+                ipao,
+            } => {
+                let focused = GetFocus();
+                let had_focus = !focused.is_invalid()
+                    && (focused == clip_hwnd || IsChild(clip_hwnd, focused).as_bool());
+                if let Some(ipao) = ipao {
+                    let _ = ipao.OnFrameWindowActivate(false);
+                }
+                let _ = ShowWindow(clip_hwnd, SW_HIDE);
+                // Hiding a focused child drops Win32 focus to NULL; hand focus straight back
+                // to main_hwnd so egui modals, search boxes, and SSH tabs can type immediately!
+                if GetForegroundWindow() == main_hwnd
+                    && (had_focus || GetFocus().is_invalid())
+                {
+                    let _ = SetFocus(Some(main_hwnd));
+                }
+            }
+            ViewportAction::Show {
+                clip_hwnd,
+                ax_hwnd,
+                ipao,
+                was_visible,
+                target_x,
+                target_y,
+                w,
+                h,
+            } => {
+                ensure_clip_ime_not_wiped(clip_hwnd);
+                if !was_visible {
+                    let _ = SetWindowPos(
+                        clip_hwnd,
+                        Some(HWND_TOP),
+                        target_x,
+                        target_y,
+                        w,
+                        h,
+                        SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                    );
+                    if let Some(ipao) = ipao {
+                        let _ = ipao.OnFrameWindowActivate(true);
+                    }
+                } else {
+                    let _ = SetWindowPos(
+                        clip_hwnd,
+                        None,
+                        target_x,
+                        target_y,
+                        w,
+                        h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                let _ = MoveWindow(ax_hwnd, 0, 0, w.max(64), h.max(64), true);
+            }
+        }
+    }
 }
 
 /// FerrumTerm "Fit to window size" + Auto-DPI HiDPI Scaling:
@@ -1942,30 +2045,37 @@ pub fn is_rdp_fullscreen_on_ui_thread(runtime_id: Uuid) -> bool {
 }
 
 pub fn destroy_on_ui_thread(runtime_id: Uuid) {
-    INSTANCES.with(|cell| {
-        if let Some(inst) = cell.borrow_mut().remove(&runtime_id) {
-            unsafe {
-                let _ = disp_call(&inst.dispatch, "Disconnect", Vec::new());
-                if let Some(fs_hwnd) = inst.fullscreen_hwnd {
-                    let uid_ptr = GetWindowLongPtrW(fs_hwnd, GWLP_USERDATA) as *mut Uuid;
-                    if !uid_ptr.is_null() {
-                        SetWindowLongPtrW(fs_hwnd, GWLP_USERDATA, 0);
-                        let _ = Box::from_raw(uid_ptr);
-                    }
-                    let _ = DestroyWindow(fs_hwnd);
+    let removed = INSTANCES.with(|cell| cell.borrow_mut().remove(&runtime_id));
+    if let Some(inst) = removed {
+        unsafe {
+            let focused = GetFocus();
+            let had_focus = !focused.is_invalid()
+                && (focused == inst.clip_hwnd || IsChild(inst.clip_hwnd, focused).as_bool());
+            let _ = disp_call(&inst.dispatch, "Disconnect", Vec::new());
+            if let Some(fs_hwnd) = inst.fullscreen_hwnd {
+                let uid_ptr = GetWindowLongPtrW(fs_hwnd, GWLP_USERDATA) as *mut Uuid;
+                if !uid_ptr.is_null() {
+                    SetWindowLongPtrW(fs_hwnd, GWLP_USERDATA, 0);
+                    let _ = Box::from_raw(uid_ptr);
                 }
-                if let Some(det_hwnd) = inst.detached_hwnd {
-                    let uid_ptr = GetWindowLongPtrW(det_hwnd, GWLP_USERDATA) as *mut Uuid;
-                    if !uid_ptr.is_null() {
-                        SetWindowLongPtrW(det_hwnd, GWLP_USERDATA, 0);
-                        let _ = Box::from_raw(uid_ptr);
-                    }
-                    let _ = DestroyWindow(det_hwnd);
+                let _ = DestroyWindow(fs_hwnd);
+            }
+            if let Some(det_hwnd) = inst.detached_hwnd {
+                let uid_ptr = GetWindowLongPtrW(det_hwnd, GWLP_USERDATA) as *mut Uuid;
+                if !uid_ptr.is_null() {
+                    SetWindowLongPtrW(det_hwnd, GWLP_USERDATA, 0);
+                    let _ = Box::from_raw(uid_ptr);
                 }
-                let _ = DestroyWindow(inst.clip_hwnd);
+                let _ = DestroyWindow(det_hwnd);
+            }
+            let _ = DestroyWindow(inst.clip_hwnd);
+            if GetForegroundWindow() == inst.main_hwnd
+                && (had_focus || GetFocus().is_invalid())
+            {
+                let _ = SetFocus(Some(inst.main_hwnd));
             }
         }
-    });
+    }
 }
 
 // ============================================================================
@@ -2232,6 +2342,16 @@ unsafe extern "system" fn main_subclass_wnd_proc(
     }
 
     match msg {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            // Clicking anywhere on the egui surface (modals, sidebar, toolbar, SSH terminal)
+            // delivers mouse-down to main_hwnd, whereas winit 0.30 does NOT call SetFocus(hwnd).
+            // If Win32 focus was held by an embedded RDP child HWND (or NULL after hiding it),
+            // restore focus to main_hwnd BEFORE winit handles the click so typing works immediately!
+            if GetFocus() != hwnd {
+                deactivate_embedded_rdp_on_main(hwnd);
+                let _ = SetFocus(Some(hwnd));
+            }
+        }
         WM_ENTERSIZEMOVE => {
             MAIN_IN_SIZEMOVE.store(true, Ordering::SeqCst);
         }
@@ -2512,6 +2632,61 @@ mod tests {
 
             assert!(!set_borderless_fullscreen_on_ui_thread(raw, false));
             let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn main_subclass_restores_focus_from_child_on_lbuttondown() {
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+        ensure_window_classes();
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let cls = wide_null("FerrumTermRdpClip");
+            let empty = wide_null("");
+            let main_hwnd = CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(empty.as_ptr()),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
+                20,
+                20,
+                400,
+                300,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .expect("main test window created");
+            let child_hwnd = CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(empty.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                10,
+                10,
+                150,
+                150,
+                Some(main_hwnd),
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .expect("child test window created");
+
+            install_main_window_hook(main_hwnd.0 as isize, Arc::new(|| {}));
+            let _ = SetForegroundWindow(main_hwnd);
+            let _ = SetFocus(Some(child_hwnd));
+            if GetFocus() == child_hwnd {
+                let _ = SendMessageW(main_hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(LPARAM(0)));
+                assert_eq!(
+                    GetFocus(),
+                    main_hwnd,
+                    "WM_LBUTTONDOWN on main_hwnd must restore Win32 keyboard focus from child HWND"
+                );
+            }
+
+            let _ = DestroyWindow(main_hwnd);
         }
     }
 }

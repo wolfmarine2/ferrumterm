@@ -939,6 +939,9 @@ impl FerrumTermApp {
         {
             proto_rdp::native_win::ensure_clip_children_on_ui_thread(self.mgr.main_hwnd);
             let blocked_by_overlay = self.modal.is_some() || egui::Popup::is_any_open(ctx);
+            if blocked_by_overlay {
+                proto_rdp::native_win::focus_main_window_on_ui_thread(self.mgr.main_hwnd);
+            }
             let mut placed_map: HashMap<Uuid, &NativeRdpPlacement> = HashMap::new();
             for p in placements {
                 placed_map.insert(p.runtime_id, p);
