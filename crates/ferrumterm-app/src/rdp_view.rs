@@ -455,8 +455,8 @@ pub fn render_graphical_pane(
                     rdp.pending_fit_at = Some(Instant::now() + Duration::from_millis(320));
                 }
 
-                // Never call blocking COM UpdateSessionDisplaySettings mid-drag across monitors!
-                if in_sizemove {
+                // Never call blocking COM UpdateSessionDisplaySettings mid-drag or while a modal/popup hides RDP!
+                if in_sizemove || modal_open || egui::Popup::is_any_open(ui.ctx()) {
                     if rdp.pending_fit_at.is_some() {
                         rdp.pending_fit_at = Some(Instant::now() + Duration::from_millis(320));
                     }
@@ -466,21 +466,30 @@ pub fn render_graphical_pane(
                         if rdp.auto_fit && pw >= 320 && ph >= 240 {
                             #[cfg(windows)]
                             {
-                                if let Ok((w, h, sc)) = proto_rdp::native_win::fit_display_on_ui_thread(
+                                match proto_rdp::native_win::fit_display_on_ui_thread(
                                     tab_id,
                                     pw as u32,
                                     ph as u32,
                                     rdp.zoom_percent,
                                 ) {
-                                    rdp.desktop_w = w;
-                                    rdp.desktop_h = h;
-                                    rdp.desktop_scale = sc;
-                                    if !rdp.initial_fit_done
-                                        && rdp.connected_at.elapsed() < Duration::from_secs(7)
-                                    {
-                                        rdp.initial_fit_done = true;
-                                        rdp.pending_fit_at =
-                                            Some(Instant::now() + Duration::from_millis(2500));
+                                    Ok((w, h, sc)) => {
+                                        rdp.desktop_w = w;
+                                        rdp.desktop_h = h;
+                                        rdp.desktop_scale = sc;
+                                        if !rdp.initial_fit_done
+                                            && rdp.connected_at.elapsed() < Duration::from_secs(8)
+                                        {
+                                            rdp.initial_fit_done = true;
+                                            rdp.pending_fit_at =
+                                                Some(Instant::now() + Duration::from_millis(2500));
+                                        }
+                                    }
+                                    Err(_) => {
+                                        // Remote logon still initializing display channel; retry gently without Reconnect()!
+                                        if rdp.connected_at.elapsed() < Duration::from_secs(15) {
+                                            rdp.pending_fit_at =
+                                                Some(Instant::now() + Duration::from_millis(2000));
+                                        }
                                     }
                                 }
                             }

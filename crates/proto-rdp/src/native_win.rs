@@ -15,9 +15,10 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow, SelectObject, SetBkMode,
-    SetTextColor, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
+    GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow, RedrawWindow,
+    SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
+    RDW_UPDATENOW, TRANSPARENT,
 };
 use windows::Win32::System::Com::{
     IDispatch, DISPATCH_FLAGS, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT,
@@ -38,19 +39,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetActiveWindow, Set
 use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_REMOVE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows,
-    GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-    IsChild, IsZoomed, MoveWindow, PostMessageW, RegisterClassW, SetForegroundWindow, SetParent,
-    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
-    DLGC_WANTALLKEYS, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GWLP_WNDPROC, HWND_TOP, MA_ACTIVATE,
-    MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, WA_ACTIVE,
-    WA_INACTIVE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETDLGCODE, WM_KEYFIRST, WM_KEYLAST, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SETFOCUS,
-    WM_SIZE, WNDCLASSW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE,
-    WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
+    GetClientRect, GetForegroundWindow, GetParent, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, IsChild, IsZoomed, MoveWindow, PostMessageW, RegisterClassW,
+    SetForegroundWindow, SetParent, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, DLGC_WANTALLKEYS, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA,
+    GWLP_WNDPROC, HWND_TOP, MA_ACTIVATE, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    SW_SHOW, WA_ACTIVE, WA_INACTIVE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETDLGCODE, WM_KEYFIRST,
+    WM_KEYLAST, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
+    WM_RBUTTONDOWN, WM_SETFOCUS, WM_SIZE, WNDCLASSW, WNDPROC, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME,
+    WS_EX_STATICEDGE, WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows_core::{BSTR, GUID, HRESULT, IUnknown, Interface, PCWSTR};
 
@@ -782,7 +783,15 @@ unsafe extern "system" fn detached_wnd_proc(
     }
 }
 
-unsafe extern "system" fn ensure_clip_siblings_proc(child: HWND, _lparam: LPARAM) -> BOOL {
+/// Adds WS_CLIPSIBLINGS ONLY to direct child HWNDs of `main_hwnd` (passed in lparam).
+/// CRITICAL: EnumChildWindows is recursive! Mutating WS_CLIPSIBLINGS on internal mstscax.dll
+/// grandchildren (OPWindowClass / IHWindowClass) clips out the first RDP session's output
+/// surface the moment a second RDP session is opened!
+unsafe extern "system" fn ensure_clip_siblings_proc(child: HWND, lparam: LPARAM) -> BOOL {
+    let expected_parent = HWND(lparam.0 as *mut c_void);
+    if GetParent(child).ok() != Some(expected_parent) {
+        return BOOL(1);
+    }
     let style = GetWindowLongPtrW(child, GWL_STYLE);
     let needed = WS_CLIPSIBLINGS.0 as isize;
     if (style & needed) == 0 {
@@ -1085,10 +1094,14 @@ unsafe fn apply_rdp_properties(
         let _ = disp_put(&adv, "BitmapPeristence", make_var_i4(1));
     }
 
-    // Set native Windows HiDPI DesktopScaleFactor & Hardware Mode BEFORE Connect()
+    // Set native Windows HiDPI DesktopScaleFactor BEFORE Connect().
+    // CRITICAL: Keep EnableHardwareMode = false (GDI/DWM presenter)!
+    // Setting EnableHardwareMode = true uses DirectX/DirectComposition swapchains inside our
+    // OpenGL parent HWND, which causes solid white screens & presenter contention whenever
+    // 2+ MsTscAx instances exist in the same process or when switching/hiding tabs.
     let _ = set_extended_property(disp, "DesktopScaleFactor", make_var_u4(scale));
     let _ = set_extended_property(disp, "DeviceScaleFactor", make_var_u4(100));
-    let _ = set_extended_property(disp, "EnableHardwareMode", make_var_bool(true));
+    let _ = set_extended_property(disp, "EnableHardwareMode", make_var_bool(false));
 
     Ok(())
 }
@@ -1365,8 +1378,15 @@ pub fn create_embedded_rdp_on_ui_thread(
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let monitor_scale = detect_monitor_scale(main_hwnd);
 
-        // Ensure sibling child windows have WS_CLIPSIBLINGS so nothing paints over RDP
-        let _ = EnumChildWindows(Some(main_hwnd), Some(ensure_clip_siblings_proc), LPARAM(0));
+        // Deactivate any previously active embedded RDP in main_hwnd before creating a new one
+        deactivate_embedded_rdp_on_main(main_hwnd);
+
+        // Ensure ONLY direct child windows of main_hwnd have WS_CLIPSIBLINGS (never mstscax internals!)
+        let _ = EnumChildWindows(
+            Some(main_hwnd),
+            Some(ensure_clip_siblings_proc),
+            LPARAM(main_hwnd.0 as isize),
+        );
 
         let clip_cls = wide_null("FerrumTermRdpClip");
         let empty = wide_null("");
@@ -1546,7 +1566,7 @@ pub fn set_viewport_on_ui_thread(
     h: i32,
     visible: bool,
     zoom_percent: u32,
-    _scroll_x: i32,
+    restore_main_focus_on_hide: bool,
     _scroll_y: i32,
 ) {
     enum ViewportAction {
@@ -1635,8 +1655,10 @@ pub fn set_viewport_on_ui_thread(
                 }
                 let _ = ShowWindow(clip_hwnd, SW_HIDE);
                 // Hiding a focused child drops Win32 focus to NULL; hand focus straight back
-                // to main_hwnd so egui modals, search boxes, and SSH tabs can type immediately!
-                if GetForegroundWindow() == main_hwnd
+                // to main_hwnd when hiding for a modal/popup/non-RDP tab (skip when switching
+                // directly to another visible RDP tab to prevent focus bounce!).
+                if restore_main_focus_on_hide
+                    && GetForegroundWindow() == main_hwnd
                     && (had_focus || GetFocus().is_invalid())
                 {
                     let _ = SetFocus(Some(main_hwnd));
@@ -1666,6 +1688,15 @@ pub fn set_viewport_on_ui_thread(
                     if let Some(ipao) = ipao {
                         let _ = ipao.OnFrameWindowActivate(true);
                     }
+                    let _ = MoveWindow(ax_hwnd, 0, 0, w.max(64), h.max(64), true);
+                    // Force complete repaint of ActiveX child tree (OPWindowClass) even if (w, h)
+                    // did not change across hide -> show tab/modal transitions!
+                    let _ = RedrawWindow(
+                        Some(clip_hwnd),
+                        None,
+                        None,
+                        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                    );
                 } else {
                     let _ = SetWindowPos(
                         clip_hwnd,
@@ -1676,8 +1707,8 @@ pub fn set_viewport_on_ui_thread(
                         h,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
+                    let _ = MoveWindow(ax_hwnd, 0, 0, w.max(64), h.max(64), true);
                 }
-                let _ = MoveWindow(ax_hwnd, 0, 0, w.max(64), h.max(64), true);
             }
         }
     }
@@ -1722,21 +1753,32 @@ pub fn fit_display_on_ui_thread(
                 (vw, vh, snap_rdp_scale(combined_pct))
             };
 
-            // Only call remote display update when actually connected (Connected == 1)
-            let is_connected = disp_get_i2(&inst.dispatch, "Connected").unwrap_or(0) == 1;
-            if !is_connected {
-                return Ok((inst.last_applied_w, inst.last_applied_h, desk_scale));
+            // Never resize an invisible embedded RDP HWND (e.g. while hidden behind another tab/modal)
+            if inst.detached_hwnd.is_none()
+                && inst.fullscreen_hwnd.is_none()
+                && !inst.last_placed.map(|p| p.4).unwrap_or(false)
+            {
+                return Ok((inst.last_applied_w, inst.last_applied_h, inst.last_applied_scale));
             }
 
-            // Skip redundant no-op updates
-            if inst.last_applied_w == w
-                && inst.last_applied_h == h
+            // Only call remote display update when connected (Connected == 1) AND IHWindowClass is live
+            let is_connected = disp_get_i2(&inst.dispatch, "Connected").unwrap_or(0) == 1;
+            if !is_connected || find_ih_hwnd(inst.ax_hwnd).is_none() {
+                return Ok((inst.last_applied_w, inst.last_applied_h, inst.last_applied_scale));
+            }
+
+            // Skip redundant no-op updates (or sub-8px jitter on initial logon)
+            if inst.last_applied_w.abs_diff(w) <= 8
+                && inst.last_applied_h.abs_diff(h) <= 8
                 && inst.last_applied_scale == desk_scale
             {
-                return Ok((w, h, desk_scale));
+                return Ok((inst.last_applied_w, inst.last_applied_h, inst.last_applied_scale));
             }
 
-            let live_res = disp_call(
+            // Use non-destructive dynamic UpdateSessionDisplaySettings ONLY.
+            // NEVER fall back to Reconnect(w, h) here — aborting & reconnecting mid-logon
+            // wedges the remote Windows "Remote Desktop Configuration" (SessionEnv) service!
+            disp_call(
                 &inst.dispatch,
                 "UpdateSessionDisplaySettings",
                 vec![
@@ -1748,14 +1790,7 @@ pub fn fit_display_on_ui_thread(
                     make_var_u4(desk_scale),
                     make_var_u4(100),
                 ],
-            );
-            if live_res.is_err() {
-                let _ = disp_call(
-                    &inst.dispatch,
-                    "Reconnect",
-                    vec![make_var_u4(w), make_var_u4(h)],
-                );
-            }
+            )?;
 
             inst.zoom_percent = zoom;
             inst.last_applied_w = w;
@@ -1769,7 +1804,12 @@ pub fn fit_display_on_ui_thread(
                 inst.last_view_h.max(64) as i32,
                 true,
             );
-            focus_rdp_control(inst.ax_hwnd, inst.ipao.as_ref());
+            let _ = RedrawWindow(
+                Some(inst.clip_hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
             Ok((w, h, desk_scale))
         }
     })
@@ -2464,15 +2504,17 @@ unsafe extern "system" fn main_subclass_wnd_proc(
                         .map(|(&uid, i)| (uid, i.ax_hwnd, i.ipao.clone()))
                         .collect()
                 });
+            let mut focused_one = false;
             for (uid, ax, ipao) in embedded_visible {
                 if let Some(ref active_obj) = ipao {
                     let _ = active_obj.OnFrameWindowActivate(active);
                 }
                 if !active {
                     let _ = reset_rdp_modifiers_on_ui_thread_no_focus(uid);
-                } else if act_state == WA_ACTIVE {
+                } else if act_state == WA_ACTIVE && !focused_one {
                     // Alt-Tab back to FerrumTerm with an embedded RDP pane visible -> restore IHWindowClass focus!
                     focus_rdp_control(ax, ipao.as_ref());
+                    focused_one = true;
                 }
             }
         }
@@ -2685,6 +2727,127 @@ mod tests {
                     "WM_LBUTTONDOWN on main_hwnd must restore Win32 keyboard focus from child HWND"
                 );
             }
+
+            let _ = DestroyWindow(main_hwnd);
+        }
+    }
+
+    #[test]
+    fn two_mstscax_instances_do_not_corrupt_internal_child_styles() {
+        let atl = get_atl().expect("atl.dll must load");
+        ensure_window_classes();
+        unsafe {
+            let _ = OleInitialize(None);
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let cls = wide_null("FerrumTermRdpClip");
+            let empty = wide_null("");
+            let main_hwnd = CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(empty.as_ptr()),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                0,
+                0,
+                1280,
+                800,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .expect("main_hwnd");
+
+            let create_one = |parent: HWND| -> (HWND, HWND, IDispatch) {
+                let clip = CreateWindowExW(
+                    WS_EX_CONTROLPARENT,
+                    PCWSTR(cls.as_ptr()),
+                    PCWSTR(empty.as_ptr()),
+                    WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                    0,
+                    0,
+                    640,
+                    480,
+                    Some(parent),
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+                .unwrap();
+                let ax = CreateWindowExW(
+                    WS_EX_CONTROLPARENT,
+                    PCWSTR(cls.as_ptr()),
+                    PCWSTR(empty.as_ptr()),
+                    WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_TABSTOP,
+                    0,
+                    0,
+                    640,
+                    480,
+                    Some(clip),
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+                .unwrap();
+                let prog = wide_null("MsTscAx.MsTscAx.12");
+                let mut cont: *mut c_void = std::ptr::null_mut();
+                let mut ctrl: *mut c_void = std::ptr::null_mut();
+                let hr = (atl.create_control_ex)(
+                    prog.as_ptr(),
+                    ax,
+                    std::ptr::null_mut(),
+                    &mut cont,
+                    &mut ctrl,
+                    &GUID::zeroed(),
+                    std::ptr::null_mut(),
+                );
+                assert!(hr.is_ok(), "AtlAxCreateControlEx failed: 0x{:08x}", hr.0);
+                if !cont.is_null() {
+                    drop(IUnknown::from_raw(cont));
+                }
+                let unk = IUnknown::from_raw(ctrl);
+                let disp: IDispatch = unk.cast().unwrap();
+                apply_rdp_properties(
+                    &disp,
+                    "127.0.0.1",
+                    3389,
+                    "Administrator",
+                    "TestPass",
+                    None,
+                    1280,
+                    720,
+                    150,
+                    1,
+                )
+                .unwrap();
+                (clip, ax, disp)
+            };
+
+            let (clip1, ax1, disp1) = create_one(main_hwnd);
+            // Verify EnableHardwareMode = false succeeds on MsTscAx.12 (prevents multi-RDP white screen)
+            set_extended_property(&disp1, "EnableHardwareMode", make_var_bool(false))
+                .expect("EnableHardwareMode=false failed");
+
+            // Record style of ax1 (a grandchild of main_hwnd) before creating RDP #2
+            let ax1_style_before = GetWindowLongPtrW(ax1, GWL_STYLE);
+
+            // Simulate creating RDP #2 calling our non-recursive ensure_clip_siblings_proc
+            let _ = EnumChildWindows(
+                Some(main_hwnd),
+                Some(ensure_clip_siblings_proc),
+                LPARAM(main_hwnd.0 as isize),
+            );
+            let (_clip2, _ax2, _disp2) = create_one(main_hwnd);
+
+            let ax1_style_after = GetWindowLongPtrW(ax1, GWL_STYLE);
+            assert_eq!(
+                ax1_style_before, ax1_style_after,
+                "Creating RDP #2 must NEVER mutate styles of RDP #1's internal child HWNDs!"
+            );
+            assert_ne!(
+                GetWindowLongPtrW(clip1, GWL_STYLE) & (WS_CLIPSIBLINGS.0 as isize),
+                0,
+                "Direct child clip1 must keep WS_CLIPSIBLINGS"
+            );
 
             let _ = DestroyWindow(main_hwnd);
         }

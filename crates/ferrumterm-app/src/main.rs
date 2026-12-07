@@ -223,6 +223,20 @@ impl FerrumTermApp {
     }
 
     fn connect_session_config(&mut self, cfg: &SessionConfig) {
+        // In single-pane mode, hide any currently visible embedded RDP in the target pane
+        // BEFORE creating a new MsTscAx control so two active controls never overlap during Connect().
+        #[cfg(windows)]
+        if cfg.protocol == ProtocolKind::Rdp && self.split_mode == SplitMode::Single {
+            if let Some(prev_id) = self.panes.get(self.focused_pane).copied().flatten() {
+                if let Some(prev_tab) = self.tabs.get(&prev_id) {
+                    if matches!(prev_tab.backend, SessionBackend::RdpNative) {
+                        proto_rdp::native_win::set_viewport_on_ui_thread(
+                            prev_id, 0, 0, 0, 0, false, 100, false, 0,
+                        );
+                    }
+                }
+            }
+        }
         match self
             .mgr
             .open_session(cfg, 110, 32, self.last_central_phys)
@@ -1033,7 +1047,11 @@ impl FerrumTermApp {
             for p in placements {
                 placed_map.insert(p.runtime_id, p);
             }
+            let any_rdp_will_show = !blocked_by_overlay && !placed_map.is_empty();
 
+            // Two-pass synchronization:
+            // Pass 1: Hide ALL inactive / overlay-blocked embedded RDP HWNDs FIRST so two
+            // overlapping MsTscAx controls NEVER fight over Z-order, activation, or focus.
             for tab in self.tabs.values() {
                 if !matches!(tab.backend, SessionBackend::RdpNative) {
                     continue;
@@ -1043,8 +1061,34 @@ impl FerrumTermApp {
                 if detached || in_rdp_fs {
                     continue;
                 }
-                if !blocked_by_overlay {
-                    if let Some(p) = placed_map.get(&tab.id) {
+                if blocked_by_overlay || !placed_map.contains_key(&tab.id) {
+                    proto_rdp::native_win::set_viewport_on_ui_thread(
+                        tab.id,
+                        0,
+                        0,
+                        0,
+                        0,
+                        false,
+                        100,
+                        !any_rdp_will_show,
+                        0,
+                    );
+                }
+            }
+
+            // Pass 2: Show & place visible embedded RDP HWNDs SECOND.
+            if !blocked_by_overlay {
+                for p in placements {
+                    if let Some(tab) = self.tabs.get(&p.runtime_id) {
+                        if !matches!(tab.backend, SessionBackend::RdpNative) {
+                            continue;
+                        }
+                        let detached = tab.rdp.as_ref().map(|r| r.detached).unwrap_or(false);
+                        let in_rdp_fs =
+                            proto_rdp::native_win::is_rdp_fullscreen_on_ui_thread(tab.id);
+                        if detached || in_rdp_fs {
+                            continue;
+                        }
                         proto_rdp::native_win::set_viewport_on_ui_thread(
                             tab.id,
                             p.phys_x,
@@ -1053,16 +1097,11 @@ impl FerrumTermApp {
                             p.phys_h,
                             true,
                             p.zoom_percent,
-                            0,
+                            false,
                             0,
                         );
-                        continue;
                     }
                 }
-                // Hide HWND when tab is inactive OR whenever any popup/context menu/modal is open!
-                proto_rdp::native_win::set_viewport_on_ui_thread(
-                    tab.id, 0, 0, 0, 0, false, 100, 0, 0,
-                );
             }
         }
     }
