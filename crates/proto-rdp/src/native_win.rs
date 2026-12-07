@@ -364,20 +364,31 @@ unsafe fn layout_rdp_fullscreen_children(hwnd: HWND, uid: Uuid) {
     let w = (rc.right - rc.left).max(64);
     let h = (rc.bottom - rc.top).max(64);
     let bar_h = rdp_fs_bar_height(hwnd);
-    INSTANCES.with(|cell| {
-        if let Some(inst) = cell.borrow_mut().get_mut(&uid) {
-            let top_y = if inst.fullscreen_bar_hidden {
-                RDP_FS_STRIP_H
-            } else {
-                bar_h
-            };
-            let vh = (h - top_y).max(64);
-            let _ = MoveWindow(inst.clip_hwnd, 0, top_y, w, vh, true);
-            let _ = MoveWindow(inst.ax_hwnd, 0, 0, w, vh, true);
-            inst.last_view_w = w as u32;
-            inst.last_view_h = vh as u32;
-        }
+    let target = INSTANCES.with(|cell| {
+        let Ok(mut map) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let inst = map.get_mut(&uid)?;
+        let top_y = if inst.fullscreen_bar_hidden {
+            RDP_FS_STRIP_H
+        } else {
+            bar_h
+        };
+        let vh = (h - top_y).max(64);
+        inst.last_view_w = w as u32;
+        inst.last_view_h = vh as u32;
+        Some((inst.clip_hwnd, inst.ax_hwnd, top_y, vh))
     });
+    if let Some((clip_hwnd, ax_hwnd, top_y, vh)) = target {
+        let _ = MoveWindow(clip_hwnd, 0, top_y, w, vh, true);
+        let _ = MoveWindow(ax_hwnd, 0, 0, w, vh, true);
+        let _ = RedrawWindow(
+            Some(clip_hwnd),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+    }
 }
 
 /// Pure-Win32 (ZERO OpenGL!) Fullscreen container window for native GPU mstscax RDP!
@@ -406,13 +417,15 @@ unsafe extern "system" fn rdp_fullscreen_wnd_proc(
             let (title_txt, bar_hidden) = if !uid_ptr.is_null() {
                 let uid = *uid_ptr;
                 INSTANCES.with(|cell| {
-                    cell.borrow()
-                        .get(&uid)
-                        .map(|i| {
-                            (
-                                format!("FerrumTerm RDP 全屏 — {} ({})", i.title, i.host),
-                                i.fullscreen_bar_hidden,
-                            )
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|map| {
+                            map.get(&uid).map(|i| {
+                                (
+                                    format!("FerrumTerm RDP 全屏 — {} ({})", i.title, i.host),
+                                    i.fullscreen_bar_hidden,
+                                )
+                            })
                         })
                         .unwrap_or_else(|| ("FerrumTerm RDP 全屏".to_string(), false))
                 })
@@ -642,10 +655,11 @@ unsafe extern "system" fn clip_wnd_proc(
         WM_GETDLGCODE => return LRESULT(DLGC_WANTALLKEYS as isize),
         WM_SETFOCUS => {
             let target = INSTANCES.with(|cell| {
-                cell.borrow()
-                    .values()
-                    .find(|i| i.clip_hwnd == hwnd || i.ax_hwnd == hwnd)
-                    .map(|i| (i.clip_hwnd, i.ax_hwnd, i.ipao.clone()))
+                cell.try_borrow().ok().and_then(|map| {
+                    map.values()
+                        .find(|i| i.clip_hwnd == hwnd || i.ax_hwnd == hwnd)
+                        .map(|i| (i.clip_hwnd, i.ax_hwnd, i.ipao.clone()))
+                })
             });
             if let Some((clip, ax, ipao)) = target {
                 ensure_clip_ime_not_wiped(clip);
@@ -655,10 +669,11 @@ unsafe extern "system" fn clip_wnd_proc(
         }
         WM_MOUSEACTIVATE => {
             let target = INSTANCES.with(|cell| {
-                cell.borrow()
-                    .values()
-                    .find(|i| i.clip_hwnd == hwnd || i.ax_hwnd == hwnd)
-                    .map(|i| (i.clip_hwnd, i.ax_hwnd, i.ipao.clone()))
+                cell.try_borrow().ok().and_then(|map| {
+                    map.values()
+                        .find(|i| i.clip_hwnd == hwnd || i.ax_hwnd == hwnd)
+                        .map(|i| (i.clip_hwnd, i.ax_hwnd, i.ipao.clone()))
+                })
             });
             if let Some((clip, ax, ipao)) = target {
                 ensure_clip_ime_not_wiped(clip);
@@ -686,14 +701,19 @@ unsafe extern "system" fn detached_wnd_proc(
                 let uid_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Uuid;
                 if !uid_ptr.is_null() {
                     let uid = *uid_ptr;
-                    INSTANCES.with(|cell| {
-                        if let Some(inst) = cell.borrow_mut().get_mut(&uid) {
-                            let _ = MoveWindow(inst.clip_hwnd, 0, 0, w, h, true);
-                            let _ = MoveWindow(inst.ax_hwnd, 0, 0, w, h, true);
-                            inst.last_view_w = w as u32;
-                            inst.last_view_h = h as u32;
-                        }
+                    let target = INSTANCES.with(|cell| {
+                        let Ok(mut map) = cell.try_borrow_mut() else {
+                            return None;
+                        };
+                        let inst = map.get_mut(&uid)?;
+                        inst.last_view_w = w as u32;
+                        inst.last_view_h = h as u32;
+                        Some((inst.clip_hwnd, inst.ax_hwnd))
                     });
+                    if let Some((clip_hwnd, ax_hwnd)) = target {
+                        let _ = MoveWindow(clip_hwnd, 0, 0, w, h, true);
+                        let _ = MoveWindow(ax_hwnd, 0, 0, w, h, true);
+                    }
                 }
             }
             LRESULT(0)
@@ -758,21 +778,28 @@ unsafe extern "system" fn detached_wnd_proc(
             let uid_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Uuid;
             if !uid_ptr.is_null() {
                 let uid = *uid_ptr;
-                let cb = INSTANCES.with(|cell| {
-                    let mut map = cell.borrow_mut();
-                    if let Some(inst) = map.get_mut(&uid) {
-                        let _ = SetParent(inst.clip_hwnd, Some(inst.main_hwnd));
-                        let _ = ShowWindow(inst.clip_hwnd, SW_HIDE);
-                        inst.detached_hwnd = None;
-                        return inst.on_detached_changed.clone();
-                    }
-                    None
+                let info = INSTANCES.with(|cell| {
+                    let Ok(mut map) = cell.try_borrow_mut() else {
+                        return None;
+                    };
+                    let inst = map.get_mut(&uid)?;
+                    inst.detached_hwnd = None;
+                    inst.last_placed = None;
+                    Some((inst.clip_hwnd, inst.main_hwnd, inst.on_detached_changed.clone()))
                 });
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                let _ = Box::from_raw(uid_ptr);
-                let _ = DestroyWindow(hwnd);
-                if let Some(f) = cb {
-                    f(false);
+                if let Some((clip_hwnd, main_hwnd, cb)) = info {
+                    let _ = SetParent(clip_hwnd, Some(main_hwnd));
+                    let _ = ShowWindow(clip_hwnd, SW_HIDE);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    let _ = Box::from_raw(uid_ptr);
+                    let _ = DestroyWindow(hwnd);
+                    if let Some(f) = cb {
+                        f(false);
+                    }
+                } else {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    let _ = Box::from_raw(uid_ptr);
+                    let _ = DestroyWindow(hwnd);
                 }
             } else {
                 let _ = DestroyWindow(hwnd);
@@ -1151,9 +1178,9 @@ unsafe fn focus_rdp_control(ax_hwnd: HWND, ipao: Option<&IOleInPlaceActiveObject
 
 fn notify_instance_frame_activate(runtime_id: Uuid, active: bool) {
     let ipao = INSTANCES.with(|cell| {
-        cell.borrow()
-            .get(&runtime_id)
-            .and_then(|i| i.ipao.clone())
+        cell.try_borrow()
+            .ok()
+            .and_then(|map| map.get(&runtime_id).and_then(|i| i.ipao.clone()))
     });
     if let Some(ipao) = ipao {
         unsafe {
@@ -1164,9 +1191,9 @@ fn notify_instance_frame_activate(runtime_id: Uuid, active: bool) {
 
 pub fn focus_rdp_on_ui_thread(runtime_id: Uuid) {
     let target = INSTANCES.with(|cell| {
-        cell.borrow()
-            .get(&runtime_id)
-            .map(|i| (i.ax_hwnd, i.ipao.clone()))
+        cell.try_borrow()
+            .ok()
+            .and_then(|map| map.get(&runtime_id).map(|i| (i.ax_hwnd, i.ipao.clone())))
     });
     if let Some((ax, ipao)) = target {
         unsafe {
@@ -1179,7 +1206,9 @@ pub fn focus_rdp_on_ui_thread(runtime_id: Uuid) {
 /// asynchronously after Connect().
 pub fn focus_rdp_if_connected_on_ui_thread(runtime_id: Uuid) {
     let target = INSTANCES.with(|cell| {
-        let mut map = cell.borrow_mut();
+        let Ok(mut map) = cell.try_borrow_mut() else {
+            return None;
+        };
         let inst = map.get_mut(&runtime_id)?;
         if inst.initial_input_focused {
             return None;
@@ -1204,8 +1233,10 @@ pub fn focus_rdp_if_connected_on_ui_thread(runtime_id: Uuid) {
 /// (without touching detached/fullscreen windows) before transferring Win32 focus back to egui.
 unsafe fn deactivate_embedded_rdp_on_main(main_hwnd: HWND) {
     let embedded: Vec<IOleInPlaceActiveObject> = INSTANCES.with(|cell| {
-        cell.borrow()
-            .values()
+        let Ok(map) = cell.try_borrow() else {
+            return Vec::new();
+        };
+        map.values()
             .filter(|i| {
                 i.main_hwnd == main_hwnd
                     && i.detached_hwnd.is_none()
@@ -1244,7 +1275,10 @@ pub fn is_rdp_focused() -> bool {
             return false;
         }
         INSTANCES.with(|cell| {
-            cell.borrow().values().any(|inst| {
+            let Ok(map) = cell.try_borrow() else {
+                return false;
+            };
+            map.values().any(|inst| {
                 focused == inst.clip_hwnd
                     || focused == inst.ax_hwnd
                     || IsChild(inst.clip_hwnd, focused).as_bool()
@@ -1274,7 +1308,10 @@ pub fn rdp_winit_msg_hook(msg_ptr: *const c_void) -> bool {
             return false;
         }
         let target = INSTANCES.with(|cell| {
-            cell.borrow().values().find_map(|inst| {
+            let Ok(map) = cell.try_borrow() else {
+                return None;
+            };
+            map.values().find_map(|inst| {
                 if msg.hwnd == inst.clip_hwnd
                     || msg.hwnd == inst.ax_hwnd
                     || IsChild(inst.clip_hwnd, msg.hwnd).as_bool()
@@ -1300,12 +1337,13 @@ pub fn rdp_winit_msg_hook(msg_ptr: *const c_void) -> bool {
 }
 
 fn reset_rdp_modifiers_on_ui_thread_no_focus(runtime_id: Uuid) -> Result<()> {
-    let disp = INSTANCES.with(|cell| {
-        cell.borrow()
-            .get(&runtime_id)
-            .map(|i| i.dispatch.clone())
-    })
-    .ok_or_else(|| anyhow!("Native RDP instance not found"))?;
+    let disp = INSTANCES
+        .with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|map| map.get(&runtime_id).map(|i| i.dispatch.clone()))
+        })
+        .ok_or_else(|| anyhow!("Native RDP instance not found"))?;
     unsafe {
         let connected = disp_get_i2(&disp, "Connected").unwrap_or(0) == 1;
         if connected {
@@ -1325,37 +1363,53 @@ pub fn reset_rdp_modifiers_on_ui_thread(runtime_id: Uuid) -> Result<()> {
 /// Updates KeyboardHookMode (0=local, 1=remote always, 2=fullscreen only) and cleanly reconnects.
 pub fn set_keyboard_hook_mode_on_ui_thread(runtime_id: Uuid, mode: i32) -> Result<i32> {
     let clamped = mode.clamp(0, 2);
-    INSTANCES.with(|cell| {
+    let snap = INSTANCES.with(|cell| {
         let mut map = cell.borrow_mut();
         let inst = map
             .get_mut(&runtime_id)
             .ok_or_else(|| anyhow!("Native RDP instance not found"))?;
         inst.keyboard_hook_mode = clamped;
         inst.initial_input_focused = false;
-        unsafe {
-            let active_hwnd = inst
-                .fullscreen_hwnd
-                .or(inst.detached_hwnd)
-                .unwrap_or(inst.main_hwnd);
-            let monitor_scale = detect_monitor_scale(active_hwnd);
-            let _ = disp_call(&inst.dispatch, "Disconnect", Vec::new());
-            apply_rdp_properties(
-                &inst.dispatch,
-                &inst.host,
-                inst.port,
-                &inst.username,
-                &inst.password,
-                inst.domain.as_deref(),
-                inst.last_view_w.max(800),
-                inst.last_view_h.max(600),
-                monitor_scale,
-                inst.keyboard_hook_mode,
-            )?;
-            disp_call(&inst.dispatch, "Connect", Vec::new())?;
-            focus_rdp_control(inst.ax_hwnd, inst.ipao.as_ref());
-        }
-        Ok(clamped)
-    })
+        let active_hwnd = inst
+            .fullscreen_hwnd
+            .or(inst.detached_hwnd)
+            .unwrap_or(inst.main_hwnd);
+        Ok::<_, anyhow::Error>((
+            active_hwnd,
+            inst.ax_hwnd,
+            inst.dispatch.clone(),
+            inst.ipao.clone(),
+            inst.host.clone(),
+            inst.port,
+            inst.username.clone(),
+            inst.password.clone(),
+            inst.domain.clone(),
+            inst.last_view_w.max(800),
+            inst.last_view_h.max(600),
+        ))
+    })?;
+
+    unsafe {
+        let (active_hwnd, ax_hwnd, dispatch, ipao, host, port, username, password, domain, w, h) =
+            snap;
+        let monitor_scale = detect_monitor_scale(active_hwnd);
+        let _ = disp_call(&dispatch, "Disconnect", Vec::new());
+        apply_rdp_properties(
+            &dispatch,
+            &host,
+            port,
+            &username,
+            &password,
+            domain.as_deref(),
+            w,
+            h,
+            monitor_scale,
+            clamped,
+        )?;
+        disp_call(&dispatch, "Connect", Vec::new())?;
+        focus_rdp_control(ax_hwnd, ipao.as_ref());
+    }
+    Ok(clamped)
 }
 
 // ============================================================================
@@ -1723,174 +1777,251 @@ pub fn fit_display_on_ui_thread(
     target_h: u32,
     user_zoom_percent: u32,
 ) -> Result<(u32, u32, u32)> {
-    INSTANCES.with(|cell| {
-        let mut map = cell.borrow_mut();
+    let snap = INSTANCES.with(|cell| {
+        let map = cell.borrow();
         let inst = map
-            .get_mut(&runtime_id)
+            .get(&runtime_id)
             .ok_or_else(|| anyhow!("Native RDP instance not found"))?;
+        let active_hwnd = inst
+            .fullscreen_hwnd
+            .or(inst.detached_hwnd)
+            .unwrap_or(inst.main_hwnd);
+        let embedded_hidden = inst.detached_hwnd.is_none()
+            && inst.fullscreen_hwnd.is_none()
+            && !inst.last_placed.map(|p| p.4).unwrap_or(false);
+        Ok::<_, anyhow::Error>((
+            active_hwnd,
+            inst.clip_hwnd,
+            inst.ax_hwnd,
+            inst.dispatch.clone(),
+            embedded_hidden,
+            inst.last_applied_w,
+            inst.last_applied_h,
+            inst.last_applied_scale,
+            inst.last_view_w,
+            inst.last_view_h,
+        ))
+    })?;
 
-        unsafe {
-            let active_hwnd = inst
-                .fullscreen_hwnd
-                .or(inst.detached_hwnd)
-                .unwrap_or(inst.main_hwnd);
-            let monitor_scale = detect_monitor_scale(active_hwnd);
-            let zoom = user_zoom_percent.clamp(50, 250);
-            let combined_pct = ((monitor_scale as f64) * (zoom as f64) / 100.0).round() as u32;
+    let (
+        active_hwnd,
+        clip_hwnd,
+        ax_hwnd,
+        dispatch,
+        embedded_hidden,
+        last_applied_w,
+        last_applied_h,
+        last_applied_scale,
+        last_view_w,
+        last_view_h,
+    ) = snap;
 
-            let (w, h, desk_scale) = if combined_pct < 100 {
-                let vw = (((target_w as f64) * 100.0 / (combined_pct.max(50) as f64)).round()
-                    as u32)
-                    .clamp(640, 4096)
-                    & !1;
-                let vh = (((target_h as f64) * 100.0 / (combined_pct.max(50) as f64)).round()
-                    as u32)
-                    .clamp(480, 2160);
-                (vw, vh, 100u32)
-            } else {
-                let vw = target_w.clamp(640, 4096) & !1;
-                let vh = target_h.clamp(480, 2160);
-                (vw, vh, snap_rdp_scale(combined_pct))
-            };
+    unsafe {
+        let monitor_scale = detect_monitor_scale(active_hwnd);
+        let zoom = user_zoom_percent.clamp(50, 250);
+        let combined_pct = ((monitor_scale as f64) * (zoom as f64) / 100.0).round() as u32;
 
-            // Never resize an invisible embedded RDP HWND (e.g. while hidden behind another tab/modal)
-            if inst.detached_hwnd.is_none()
-                && inst.fullscreen_hwnd.is_none()
-                && !inst.last_placed.map(|p| p.4).unwrap_or(false)
-            {
-                return Ok((inst.last_applied_w, inst.last_applied_h, inst.last_applied_scale));
-            }
+        let (w, h, desk_scale) = if combined_pct < 100 {
+            let vw = (((target_w as f64) * 100.0 / (combined_pct.max(50) as f64)).round() as u32)
+                .clamp(640, 4096)
+                & !1;
+            let vh = (((target_h as f64) * 100.0 / (combined_pct.max(50) as f64)).round() as u32)
+                .clamp(480, 2160);
+            (vw, vh, 100u32)
+        } else {
+            let vw = target_w.clamp(640, 4096) & !1;
+            let vh = target_h.clamp(480, 2160);
+            (vw, vh, snap_rdp_scale(combined_pct))
+        };
 
-            // Only call remote display update when connected (Connected == 1) AND IHWindowClass is live
-            let is_connected = disp_get_i2(&inst.dispatch, "Connected").unwrap_or(0) == 1;
-            if !is_connected || find_ih_hwnd(inst.ax_hwnd).is_none() {
-                return Ok((inst.last_applied_w, inst.last_applied_h, inst.last_applied_scale));
-            }
-
-            // Skip redundant no-op updates (or sub-8px jitter on initial logon)
-            if inst.last_applied_w.abs_diff(w) <= 8
-                && inst.last_applied_h.abs_diff(h) <= 8
-                && inst.last_applied_scale == desk_scale
-            {
-                return Ok((inst.last_applied_w, inst.last_applied_h, inst.last_applied_scale));
-            }
-
-            // Use non-destructive dynamic UpdateSessionDisplaySettings ONLY.
-            // NEVER fall back to Reconnect(w, h) here — aborting & reconnecting mid-logon
-            // wedges the remote Windows "Remote Desktop Configuration" (SessionEnv) service!
-            disp_call(
-                &inst.dispatch,
-                "UpdateSessionDisplaySettings",
-                vec![
-                    make_var_u4(w),
-                    make_var_u4(h),
-                    make_var_u4(0),
-                    make_var_u4(0),
-                    make_var_u4(0),
-                    make_var_u4(desk_scale),
-                    make_var_u4(100),
-                ],
-            )?;
-
-            inst.zoom_percent = zoom;
-            inst.last_applied_w = w;
-            inst.last_applied_h = h;
-            inst.last_applied_scale = desk_scale;
-            let _ = MoveWindow(
-                inst.ax_hwnd,
-                0,
-                0,
-                inst.last_view_w.max(64) as i32,
-                inst.last_view_h.max(64) as i32,
-                true,
-            );
-            let _ = RedrawWindow(
-                Some(inst.clip_hwnd),
-                None,
-                None,
-                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-            );
-            Ok((w, h, desk_scale))
+        // Never resize an invisible embedded RDP HWND (e.g. while hidden behind another tab/modal)
+        if embedded_hidden {
+            return Ok((last_applied_w, last_applied_h, last_applied_scale));
         }
-    })
+
+        // Only call remote display update when connected (Connected == 1) AND IHWindowClass is live
+        let is_connected = disp_get_i2(&dispatch, "Connected").unwrap_or(0) == 1;
+        if !is_connected || find_ih_hwnd(ax_hwnd).is_none() {
+            return Ok((last_applied_w, last_applied_h, last_applied_scale));
+        }
+
+        // Skip redundant no-op updates (or sub-8px jitter on initial logon)
+        if last_applied_w.abs_diff(w) <= 8
+            && last_applied_h.abs_diff(h) <= 8
+            && last_applied_scale == desk_scale
+        {
+            return Ok((last_applied_w, last_applied_h, last_applied_scale));
+        }
+
+        // Use non-destructive dynamic UpdateSessionDisplaySettings ONLY.
+        // NEVER fall back to Reconnect(w, h) here — aborting & reconnecting mid-logon
+        // wedges the remote Windows "Remote Desktop Configuration" (SessionEnv) service!
+        disp_call(
+            &dispatch,
+            "UpdateSessionDisplaySettings",
+            vec![
+                make_var_u4(w),
+                make_var_u4(h),
+                make_var_u4(0),
+                make_var_u4(0),
+                make_var_u4(0),
+                make_var_u4(desk_scale),
+                make_var_u4(100),
+            ],
+        )?;
+
+        INSTANCES.with(|cell| {
+            if let Some(inst) = cell.borrow_mut().get_mut(&runtime_id) {
+                inst.zoom_percent = zoom;
+                inst.last_applied_w = w;
+                inst.last_applied_h = h;
+                inst.last_applied_scale = desk_scale;
+            }
+        });
+
+        let _ = MoveWindow(
+            ax_hwnd,
+            0,
+            0,
+            last_view_w.max(64) as i32,
+            last_view_h.max(64) as i32,
+            true,
+        );
+        let _ = RedrawWindow(
+            Some(clip_hwnd),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+        Ok((w, h, desk_scale))
+    }
 }
 
 pub fn set_detached_on_ui_thread(runtime_id: Uuid, detach: bool) -> Result<bool> {
-    INSTANCES.with(|cell| {
-        let mut map = cell.borrow_mut();
-        let inst = map
-            .get_mut(&runtime_id)
-            .ok_or_else(|| anyhow!("Native RDP instance not found"))?;
+    if detach {
+        let snap = INSTANCES.with(|cell| {
+            let map = cell.borrow();
+            let inst = map
+                .get(&runtime_id)
+                .ok_or_else(|| anyhow!("Native RDP instance not found"))?;
+            Ok::<_, anyhow::Error>((
+                inst.detached_hwnd.is_some(),
+                inst.clip_hwnd,
+                inst.ax_hwnd,
+                inst.ipao.clone(),
+                inst.title.clone(),
+                inst.host.clone(),
+                inst.last_view_w.max(1024) as i32,
+                inst.last_view_h.max(700) as i32,
+            ))
+        })?;
+        let (already, clip_hwnd, ax_hwnd, ipao, title_s, host_s, w, h) = snap;
+        if already {
+            return Ok(true);
+        }
 
+        ensure_window_classes();
         unsafe {
-            if detach {
-                if inst.detached_hwnd.is_some() {
-                    return Ok(true);
-                }
-                ensure_window_classes();
-                let hinst = GetModuleHandleW(None).unwrap_or_default();
-                let cls = wide_null("FerrumTermRdpDetached");
-                let title = wide_null(&format!("FerrumTerm RDP — {} ({})", inst.title, inst.host));
-                let w = inst.last_view_w.max(1024) as i32;
-                let h = inst.last_view_h.max(700) as i32;
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let cls = wide_null("FerrumTermRdpDetached");
+            let title = wide_null(&format!("FerrumTerm RDP — {title_s} ({host_s})"));
 
-                let det_hwnd = CreateWindowExW(
-                    WS_EX_CONTROLPARENT,
-                    PCWSTR(cls.as_ptr()),
-                    PCWSTR(title.as_ptr()),
-                    WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
-                    120,
-                    80,
-                    w,
-                    h,
-                    None,
-                    None,
-                    Some(hinst.into()),
-                    None,
-                )
-                .map_err(|e| anyhow!("CreateWindowExW(detached) failed: {e}"))?;
+            // Create hidden first, bind state & drop INSTANCES borrow BEFORE showing/activating
+            // so synchronous WM_ACTIVATE / WM_SETFOCUS callbacks NEVER hit a RefCell borrow conflict!
+            let det_hwnd = CreateWindowExW(
+                WS_EX_CONTROLPARENT,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                120,
+                80,
+                w,
+                h,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .map_err(|e| anyhow!("CreateWindowExW(detached) failed: {e}"))?;
 
-                let boxed_id = Box::into_raw(Box::new(runtime_id));
-                SetWindowLongPtrW(det_hwnd, GWLP_USERDATA, boxed_id as isize);
+            let boxed_id = Box::into_raw(Box::new(runtime_id));
+            SetWindowLongPtrW(det_hwnd, GWLP_USERDATA, boxed_id as isize);
 
-                let _ = SetParent(inst.clip_hwnd, Some(det_hwnd));
-                let mut rc = RECT::default();
-                let _ = GetClientRect(det_hwnd, &mut rc);
-                let cw = (rc.right - rc.left).max(1);
-                let ch = (rc.bottom - rc.top).max(1);
-                let _ = SetWindowPos(inst.clip_hwnd, Some(HWND_TOP), 0, 0, cw, ch, SWP_SHOWWINDOW);
-                let _ = MoveWindow(inst.ax_hwnd, 0, 0, cw, ch, true);
-                let _ = SetForegroundWindow(det_hwnd);
-                let _ = SetActiveWindow(det_hwnd);
-                focus_rdp_control(inst.ax_hwnd, inst.ipao.as_ref());
-                inst.detached_hwnd = Some(det_hwnd);
-                Ok(true)
-            } else {
-                if let Some(det_hwnd) = inst.detached_hwnd.take() {
-                    let _ = SetParent(inst.clip_hwnd, Some(inst.main_hwnd));
-                    let _ = ShowWindow(inst.clip_hwnd, SW_SHOW);
-                    let uid_ptr = GetWindowLongPtrW(det_hwnd, GWLP_USERDATA) as *mut Uuid;
-                    if !uid_ptr.is_null() {
-                        SetWindowLongPtrW(det_hwnd, GWLP_USERDATA, 0);
-                        let _ = Box::from_raw(uid_ptr);
-                    }
-                    let _ = DestroyWindow(det_hwnd);
+            INSTANCES.with(|cell| {
+                if let Some(inst) = cell.borrow_mut().get_mut(&runtime_id) {
+                    inst.detached_hwnd = Some(det_hwnd);
                     inst.last_placed = None;
-                    let _ = SetWindowPos(
-                        inst.clip_hwnd,
-                        Some(HWND_TOP),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
-                    );
-                    focus_rdp_control(inst.ax_hwnd, inst.ipao.as_ref());
                 }
-                Ok(false)
+            });
+
+            let _ = SetParent(clip_hwnd, Some(det_hwnd));
+            let mut rc = RECT::default();
+            let _ = GetClientRect(det_hwnd, &mut rc);
+            let cw = (rc.right - rc.left).max(1);
+            let ch = (rc.bottom - rc.top).max(1);
+            let _ = SetWindowPos(clip_hwnd, Some(HWND_TOP), 0, 0, cw, ch, SWP_SHOWWINDOW);
+            let _ = MoveWindow(ax_hwnd, 0, 0, cw, ch, true);
+            let _ = ShowWindow(det_hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(det_hwnd);
+            let _ = SetActiveWindow(det_hwnd);
+            let _ = RedrawWindow(
+                Some(clip_hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
+            focus_rdp_control(ax_hwnd, ipao.as_ref());
+        }
+        Ok(true)
+    } else {
+        let taken = INSTANCES.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let inst = map
+                .get_mut(&runtime_id)
+                .ok_or_else(|| anyhow!("Native RDP instance not found"))?;
+            let det = inst.detached_hwnd.take();
+            if det.is_some() {
+                inst.last_placed = None;
+            }
+            Ok::<_, anyhow::Error>((
+                det,
+                inst.main_hwnd,
+                inst.clip_hwnd,
+                inst.ax_hwnd,
+                inst.ipao.clone(),
+            ))
+        })?;
+        let (det_opt, main_hwnd, clip_hwnd, ax_hwnd, ipao) = taken;
+        if let Some(det_hwnd) = det_opt {
+            unsafe {
+                let _ = SetParent(clip_hwnd, Some(main_hwnd));
+                let _ = ShowWindow(clip_hwnd, SW_SHOW);
+                let uid_ptr = GetWindowLongPtrW(det_hwnd, GWLP_USERDATA) as *mut Uuid;
+                if !uid_ptr.is_null() {
+                    SetWindowLongPtrW(det_hwnd, GWLP_USERDATA, 0);
+                    let _ = Box::from_raw(uid_ptr);
+                }
+                let _ = DestroyWindow(det_hwnd);
+                let _ = SetWindowPos(
+                    clip_hwnd,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
+                );
+                let _ = RedrawWindow(
+                    Some(clip_hwnd),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+                focus_rdp_control(ax_hwnd, ipao.as_ref());
             }
         }
-    })
+        Ok(false)
+    }
 }
 
 pub fn reconnect_on_ui_thread(
@@ -1899,7 +2030,7 @@ pub fn reconnect_on_ui_thread(
     new_password: Option<String>,
     new_domain: Option<String>,
 ) -> Result<()> {
-    INSTANCES.with(|cell| {
+    let snap = INSTANCES.with(|cell| {
         let mut map = cell.borrow_mut();
         let inst = map
             .get_mut(&runtime_id)
@@ -1914,47 +2045,86 @@ pub fn reconnect_on_ui_thread(
             inst.domain = if d.is_empty() { None } else { Some(d) };
         }
         inst.initial_input_focused = false;
-        unsafe {
-            let active_hwnd = inst
-                .fullscreen_hwnd
-                .or(inst.detached_hwnd)
-                .unwrap_or(inst.main_hwnd);
-            let monitor_scale = detect_monitor_scale(active_hwnd);
-            let _ = disp_call(&inst.dispatch, "Disconnect", Vec::new());
-            apply_rdp_properties(
-                &inst.dispatch,
-                &inst.host,
-                inst.port,
-                &inst.username,
-                &inst.password,
-                inst.domain.as_deref(),
-                inst.last_view_w.max(800),
-                inst.last_view_h.max(600),
-                monitor_scale,
-                inst.keyboard_hook_mode,
-            )?;
-            disp_call(&inst.dispatch, "Connect", Vec::new())?;
-            focus_rdp_control(inst.ax_hwnd, inst.ipao.as_ref());
-        }
-        Ok(())
-    })
+        let active_hwnd = inst
+            .fullscreen_hwnd
+            .or(inst.detached_hwnd)
+            .unwrap_or(inst.main_hwnd);
+        Ok::<_, anyhow::Error>((
+            active_hwnd,
+            inst.ax_hwnd,
+            inst.dispatch.clone(),
+            inst.ipao.clone(),
+            inst.host.clone(),
+            inst.port,
+            inst.username.clone(),
+            inst.password.clone(),
+            inst.domain.clone(),
+            inst.last_view_w.max(800),
+            inst.last_view_h.max(600),
+            inst.keyboard_hook_mode,
+        ))
+    })?;
+
+    unsafe {
+        let (
+            active_hwnd,
+            ax_hwnd,
+            dispatch,
+            ipao,
+            host,
+            port,
+            username,
+            password,
+            domain,
+            w,
+            h,
+            hook_mode,
+        ) = snap;
+        let monitor_scale = detect_monitor_scale(active_hwnd);
+        let _ = disp_call(&dispatch, "Disconnect", Vec::new());
+        apply_rdp_properties(
+            &dispatch,
+            &host,
+            port,
+            &username,
+            &password,
+            domain.as_deref(),
+            w,
+            h,
+            monitor_scale,
+            hook_mode,
+        )?;
+        disp_call(&dispatch, "Connect", Vec::new())?;
+        focus_rdp_control(ax_hwnd, ipao.as_ref());
+    }
+    Ok(())
 }
 
-/// Dedicated Pure-Win32 Fullscreen host for native GPU mstscax RDP (zero OpenGL black-screen!).
+/// Dedicated Pure-Win32 Fullscreen host for native mstscax RDP (zero OpenGL black-screen!).
 pub fn set_rdp_fullscreen_on_ui_thread(runtime_id: Uuid, enter: bool) -> Result<bool> {
-    let wake_main = INSTANCES.with(|cell| {
-        let mut map = cell.borrow_mut();
-        let inst = map
-            .get_mut(&runtime_id)
-            .ok_or_else(|| anyhow!("Native RDP instance not found"))?;
-
-        unsafe {
-            if enter {
-                if inst.fullscreen_hwnd.is_some() {
-                    return Ok((true, Some(inst.main_hwnd.0 as isize)));
-                }
-                ensure_window_classes();
-                let source_hwnd = inst.detached_hwnd.unwrap_or(inst.main_hwnd);
+    let wake_main: (bool, Option<isize>) = if enter {
+        let snap = INSTANCES.with(|cell| {
+            let map = cell.borrow();
+            let inst = map
+                .get(&runtime_id)
+                .ok_or_else(|| anyhow!("Native RDP instance not found"))?;
+            Ok::<_, anyhow::Error>((
+                inst.fullscreen_hwnd.is_some(),
+                inst.main_hwnd,
+                inst.detached_hwnd,
+                inst.clip_hwnd,
+                inst.ax_hwnd,
+                inst.ipao.clone(),
+                inst.title.clone(),
+            ))
+        })?;
+        let (already, main_hwnd, detached_hwnd, clip_hwnd, ax_hwnd, ipao, title_s) = snap;
+        if already {
+            (true, Some(main_hwnd.0 as isize))
+        } else {
+            ensure_window_classes();
+            unsafe {
+                let source_hwnd = detached_hwnd.unwrap_or(main_hwnd);
                 let hmon = MonitorFromWindow(source_hwnd, MONITOR_DEFAULTTONEAREST);
                 let mut mi = MONITORINFO {
                     cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -1969,13 +2139,15 @@ pub fn set_rdp_fullscreen_on_ui_thread(runtime_id: Uuid, enter: bool) -> Result<
 
                 let hinst = GetModuleHandleW(None).unwrap_or_default();
                 let cls = wide_null("FerrumTermRdpFullscreen");
-                let title = wide_null(&format!("FerrumTerm RDP 全屏 — {}", inst.title));
+                let title = wide_null(&format!("FerrumTerm RDP 全屏 — {title_s}"));
 
+                // Create hidden first (no WS_VISIBLE) and update INSTANCES BEFORE showing/activating
+                // so synchronous WM_ACTIVATE / WM_SETFOCUS on fs_hwnd & main_hwnd never hit RefCell conflicts!
                 let fs_hwnd = CreateWindowExW(
                     WS_EX_CONTROLPARENT,
                     PCWSTR(cls.as_ptr()),
                     PCWSTR(title.as_ptr()),
-                    WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
+                    WS_POPUP | WS_CLIPCHILDREN,
                     rc.left,
                     rc.top,
                     mw,
@@ -1990,15 +2162,22 @@ pub fn set_rdp_fullscreen_on_ui_thread(runtime_id: Uuid, enter: bool) -> Result<
                 let boxed_id = Box::into_raw(Box::new(runtime_id));
                 SetWindowLongPtrW(fs_hwnd, GWLP_USERDATA, boxed_id as isize);
 
-                inst.fullscreen_hwnd = Some(fs_hwnd);
-                inst.fullscreen_bar_hidden = false;
-                inst.last_placed = None;
-
                 let bar_h = rdp_fs_bar_height(fs_hwnd);
-                let _ = SetParent(inst.clip_hwnd, Some(fs_hwnd));
                 let vh = (mh - bar_h).max(64);
+
+                INSTANCES.with(|cell| {
+                    if let Some(inst) = cell.borrow_mut().get_mut(&runtime_id) {
+                        inst.fullscreen_hwnd = Some(fs_hwnd);
+                        inst.fullscreen_bar_hidden = false;
+                        inst.last_placed = None;
+                        inst.last_view_w = mw as u32;
+                        inst.last_view_h = vh as u32;
+                    }
+                });
+
+                let _ = SetParent(clip_hwnd, Some(fs_hwnd));
                 let _ = SetWindowPos(
-                    inst.clip_hwnd,
+                    clip_hwnd,
                     Some(HWND_TOP),
                     0,
                     bar_h,
@@ -2006,9 +2185,7 @@ pub fn set_rdp_fullscreen_on_ui_thread(runtime_id: Uuid, enter: bool) -> Result<
                     vh,
                     SWP_SHOWWINDOW,
                 );
-                let _ = MoveWindow(inst.ax_hwnd, 0, 0, mw, vh, true);
-                inst.last_view_w = mw as u32;
-                inst.last_view_h = vh as u32;
+                let _ = MoveWindow(ax_hwnd, 0, 0, mw, vh, true);
 
                 let _ = SetWindowPos(
                     fs_hwnd,
@@ -2022,54 +2199,92 @@ pub fn set_rdp_fullscreen_on_ui_thread(runtime_id: Uuid, enter: bool) -> Result<
                 let _ = SetForegroundWindow(fs_hwnd);
                 let _ = SetActiveWindow(fs_hwnd);
                 let _ = InvalidateRect(Some(fs_hwnd), None, true);
-                focus_rdp_control(inst.ax_hwnd, inst.ipao.as_ref());
-                Ok((true, Some(inst.main_hwnd.0 as isize)))
-            } else {
-                if let Some(fs_hwnd) = inst.fullscreen_hwnd.take() {
-                    let target_parent = inst.detached_hwnd.unwrap_or(inst.main_hwnd);
-                    let _ = SetParent(inst.clip_hwnd, Some(target_parent));
-                    if let Some(det) = inst.detached_hwnd {
-                        let mut rc = RECT::default();
-                        let _ = GetClientRect(det, &mut rc);
-                        let cw = (rc.right - rc.left).max(64);
-                        let ch = (rc.bottom - rc.top).max(64);
-                        let _ = MoveWindow(inst.clip_hwnd, 0, 0, cw, ch, true);
-                        let _ = MoveWindow(inst.ax_hwnd, 0, 0, cw, ch, true);
-                    } else {
-                        let _ = ShowWindow(inst.clip_hwnd, SW_SHOW);
-                    }
-                    inst.last_placed = None;
-                    let uid_ptr = GetWindowLongPtrW(fs_hwnd, GWLP_USERDATA) as *mut Uuid;
-                    if !uid_ptr.is_null() {
-                        SetWindowLongPtrW(fs_hwnd, GWLP_USERDATA, 0);
-                        let _ = Box::from_raw(uid_ptr);
-                    }
-                    let _ = DestroyWindow(fs_hwnd);
-                    let _ = SetForegroundWindow(target_parent);
-                    focus_rdp_control(inst.ax_hwnd, inst.ipao.as_ref());
+                let _ = RedrawWindow(
+                    Some(clip_hwnd),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+                focus_rdp_control(ax_hwnd, ipao.as_ref());
+            }
+            (true, Some(main_hwnd.0 as isize))
+        }
+    } else {
+        let taken = INSTANCES.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let inst = map
+                .get_mut(&runtime_id)
+                .ok_or_else(|| anyhow!("Native RDP instance not found"))?;
+            let fs = inst.fullscreen_hwnd.take();
+            if fs.is_some() {
+                inst.last_placed = None;
+            }
+            Ok::<_, anyhow::Error>((
+                fs,
+                inst.main_hwnd,
+                inst.detached_hwnd,
+                inst.clip_hwnd,
+                inst.ax_hwnd,
+                inst.ipao.clone(),
+            ))
+        })?;
+        let (fs_opt, main_hwnd, detached_hwnd, clip_hwnd, ax_hwnd, ipao) = taken;
+        if let Some(fs_hwnd) = fs_opt {
+            unsafe {
+                let target_parent = detached_hwnd.unwrap_or(main_hwnd);
+                let _ = SetParent(clip_hwnd, Some(target_parent));
+                if let Some(det) = detached_hwnd {
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(det, &mut rc);
+                    let cw = (rc.right - rc.left).max(64);
+                    let ch = (rc.bottom - rc.top).max(64);
+                    let _ = MoveWindow(clip_hwnd, 0, 0, cw, ch, true);
+                    let _ = MoveWindow(ax_hwnd, 0, 0, cw, ch, true);
+                } else {
+                    let _ = ShowWindow(clip_hwnd, SW_SHOW);
                 }
-                Ok((false, Some(inst.main_hwnd.0 as isize)))
+                let uid_ptr = GetWindowLongPtrW(fs_hwnd, GWLP_USERDATA) as *mut Uuid;
+                if !uid_ptr.is_null() {
+                    SetWindowLongPtrW(fs_hwnd, GWLP_USERDATA, 0);
+                    let _ = Box::from_raw(uid_ptr);
+                }
+                let _ = DestroyWindow(fs_hwnd);
+                let _ = SetForegroundWindow(target_parent);
+                let _ = RedrawWindow(
+                    Some(clip_hwnd),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+                focus_rdp_control(ax_hwnd, ipao.as_ref());
             }
         }
-    })?;
+        (false, Some(main_hwnd.0 as isize))
+    };
 
     if wake_main.0 {
         // Fit remote RDP display to full monitor resolution & DPI cleanly
         let (vw, vh, zoom) = INSTANCES.with(|cell| {
-            cell.borrow()
-                .get(&runtime_id)
-                .map(|i| (i.last_view_w, i.last_view_h, i.zoom_percent))
+            cell.try_borrow()
+                .ok()
+                .and_then(|map| {
+                    map.get(&runtime_id)
+                        .map(|i| (i.last_view_w, i.last_view_h, i.zoom_percent))
+                })
                 .unwrap_or((1920, 1080, 100))
         });
         let _ = fit_display_on_ui_thread(runtime_id, vw, vh, zoom);
     }
 
     if let Some(main_key) = wake_main.1 {
-        MAIN_HOOKS.with(|cell| {
-            if let Some(st) = cell.borrow().get(&main_key) {
-                (st.on_wake)();
-            }
+        let wake_cb = MAIN_HOOKS.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|map| map.get(&main_key).map(|st| st.on_wake.clone()))
         });
+        if let Some(cb) = wake_cb {
+            cb();
+        }
     }
 
     Ok(wake_main.0)
@@ -2493,8 +2708,10 @@ unsafe extern "system" fn main_subclass_wnd_proc(
             let active = act_state != WA_INACTIVE;
             let embedded_visible: Vec<(Uuid, HWND, Option<IOleInPlaceActiveObject>)> =
                 INSTANCES.with(|cell| {
-                    cell.borrow()
-                        .iter()
+                    let Ok(map) = cell.try_borrow() else {
+                        return Vec::new();
+                    };
+                    map.iter()
                         .filter(|(_, i)| {
                             i.main_hwnd == hwnd
                                 && i.detached_hwnd.is_none()
@@ -2849,6 +3066,130 @@ mod tests {
                 "Direct child clip1 must keep WS_CLIPSIBLINGS"
             );
 
+            let _ = DestroyWindow(main_hwnd);
+        }
+    }
+
+    #[test]
+    fn rdp_fullscreen_and_detach_enter_and_exit_without_refcell_panic() {
+        let atl = get_atl().expect("atl.dll must load");
+        ensure_window_classes();
+        unsafe {
+            let _ = OleInitialize(None);
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let cls = wide_null("FerrumTermRdpClip");
+            let empty = wide_null("");
+            let main_hwnd = CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(empty.as_ptr()),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
+                40,
+                40,
+                1024,
+                720,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .expect("main_hwnd");
+            install_main_window_hook(main_hwnd.0 as isize, Arc::new(|| {}));
+
+            let clip_hwnd = CreateWindowExW(
+                WS_EX_CONTROLPARENT,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(empty.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                0,
+                0,
+                800,
+                600,
+                Some(main_hwnd),
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap();
+            let ax_hwnd = CreateWindowExW(
+                WS_EX_CONTROLPARENT,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(empty.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_TABSTOP,
+                0,
+                0,
+                800,
+                600,
+                Some(clip_hwnd),
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap();
+            let prog = wide_null("MsTscAx.MsTscAx.12");
+            let mut cont: *mut c_void = std::ptr::null_mut();
+            let mut ctrl: *mut c_void = std::ptr::null_mut();
+            let hr = (atl.create_control_ex)(
+                prog.as_ptr(),
+                ax_hwnd,
+                std::ptr::null_mut(),
+                &mut cont,
+                &mut ctrl,
+                &GUID::zeroed(),
+                std::ptr::null_mut(),
+            );
+            assert!(hr.is_ok());
+            if !cont.is_null() {
+                drop(IUnknown::from_raw(cont));
+            }
+            let unk = IUnknown::from_raw(ctrl);
+            let dispatch: IDispatch = unk.cast().unwrap();
+            let ipao: Option<IOleInPlaceActiveObject> = unk.cast().ok();
+
+            let uid = Uuid::new_v4();
+            INSTANCES.with(|cell| {
+                cell.borrow_mut().insert(
+                    uid,
+                    NativeRdpInstance {
+                        main_hwnd,
+                        clip_hwnd,
+                        ax_hwnd,
+                        detached_hwnd: None,
+                        fullscreen_hwnd: None,
+                        fullscreen_bar_hidden: false,
+                        dispatch,
+                        ipao,
+                        title: "FsTest".into(),
+                        host: "127.0.0.1".into(),
+                        port: 3389,
+                        username: "admin".into(),
+                        password: String::new(),
+                        domain: None,
+                        keyboard_hook_mode: 1,
+                        initial_input_focused: false,
+                        last_view_w: 800,
+                        last_view_h: 600,
+                        zoom_percent: 100,
+                        last_applied_w: 800,
+                        last_applied_h: 600,
+                        last_applied_scale: 100,
+                        last_placed: Some((0, 0, 800, 600, true)),
+                        on_detached_changed: None,
+                    },
+                );
+            });
+
+            // Enter & exit RDP fullscreen (triggers synchronous WM_ACTIVATE on BOTH main_hwnd & fs_hwnd!)
+            assert!(set_rdp_fullscreen_on_ui_thread(uid, true).expect("enter rdp fullscreen"));
+            assert!(is_rdp_fullscreen_on_ui_thread(uid));
+            assert!(!set_rdp_fullscreen_on_ui_thread(uid, false).expect("exit rdp fullscreen"));
+            assert!(!is_rdp_fullscreen_on_ui_thread(uid));
+
+            // Enter & exit detached RDP window
+            assert!(set_detached_on_ui_thread(uid, true).expect("detach rdp"));
+            assert!(!set_detached_on_ui_thread(uid, false).expect("reattach rdp"));
+
+            destroy_on_ui_thread(uid);
             let _ = DestroyWindow(main_hwnd);
         }
     }
