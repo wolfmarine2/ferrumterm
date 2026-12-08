@@ -518,7 +518,7 @@ pub fn render_graphical_pane(
             _ => String::new(),
         };
         if let Some(fdp) = tab.fdp.as_mut() {
-            if fdp.all_black_frames >= 2 && tab.status == SessionStatus::Active {
+            if fdp.all_black_frames >= 1 && tab.status == SessionStatus::Active {
                 let hint = if fdp.backend_name.contains("virtual") {
                     format!(
                         "远端当前运行在无头虚拟桌面 ({}) 且画面为纯黑：请检查远端是否已安装桌面环境/终端（如 xfce4 / openbox / xterm），或将远端 ferrumd 升级至最新版。",
