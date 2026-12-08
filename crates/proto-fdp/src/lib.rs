@@ -28,6 +28,9 @@ use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
+/// Maximum supported FDP target frame rate (covers 144 / 160 / 165 Hz high-refresh displays).
+pub const FDP_MAX_FPS: u16 = 165;
+
 /// Decoded RGBA8888 dirty tile rectangle ready for direct blit into FerrumTerm's `GraphicalFramebuffer`.
 #[derive(Debug, Clone)]
 pub struct FdpTileRect {
@@ -165,7 +168,7 @@ pub fn build_ferrumd_exec_command(
     let gh = geometry.1.clamp(480, 2160);
     flags.push_str(&format!(
         " --geometry {gw}x{gh} --fps {} --quality {}",
-        fps.clamp(5, 120),
+        fps.clamp(5, FDP_MAX_FPS),
         quality.clamp(10, 100)
     ));
     if prefer_zstd {
@@ -298,7 +301,7 @@ impl FdpSessionHandle {
             client_name: cfg.client_name,
             supported_codecs: CodecId::default_pure_rust(),
             capabilities: Capabilities::all_standard(),
-            preferred_fps: cfg.preferred_fps.clamp(5, 120),
+            preferred_fps: cfg.preferred_fps.clamp(5, FDP_MAX_FPS),
             preferred_quality: cfg.preferred_quality.clamp(10, 100),
             tile_size: DEFAULT_TILE_SIZE,
             initial_width: cfg.initial_width,
@@ -1049,5 +1052,27 @@ mod tests {
         assert!(cmd.contains("--quality 90"));
         assert!(cmd.contains("--prefer-zstd"));
         assert!(cmd.contains("--self-cleanup"));
+
+        let hi_cmd = build_ferrumd_exec_command(
+            Some("/usr/local/bin/ferrumd"),
+            false,
+            "auto",
+            (2560, 1440),
+            160,
+            85,
+            false,
+        );
+        assert!(hi_cmd.contains("--fps 160"));
+
+        let capped_cmd = build_ferrumd_exec_command(
+            Some("/usr/local/bin/ferrumd"),
+            false,
+            "auto",
+            (2560, 1440),
+            240,
+            85,
+            false,
+        );
+        assert!(capped_cmd.contains(&format!("--fps {FDP_MAX_FPS}")));
     }
 }

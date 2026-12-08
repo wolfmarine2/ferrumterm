@@ -44,6 +44,10 @@ pub struct GraphicalFramebuffer {
     pub height: u16,
     pub rgba: Vec<u8>,
     pub dirty: bool,
+    /// True when the entire framebuffer must be uploaded (first frame or geometry change).
+    pub full_dirty: bool,
+    /// Union bounding box `(x0, y0, x1, y1)` of modified pixels since the last GPU upload.
+    pub dirty_rect: Option<(usize, usize, usize, usize)>,
     pub texture: Option<egui::TextureHandle>,
 }
 
@@ -63,8 +67,41 @@ impl GraphicalFramebuffer {
             height: h,
             rgba,
             dirty: true,
+            full_dirty: true,
+            dirty_rect: None,
             texture: None,
         }
+    }
+
+    #[inline]
+    fn mark_dirty_rect(&mut self, x: usize, y: usize, w: usize, h: usize) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let x1 = x + w;
+        let y1 = y + h;
+        self.dirty_rect = Some(match self.dirty_rect {
+            Some((ox0, oy0, ox1, oy1)) => (ox0.min(x), oy0.min(y), ox1.max(x1), oy1.max(y1)),
+            None => (x, y, x1, y1),
+        });
+        self.dirty = true;
+    }
+
+    /// Extract a contiguous RGBA slice for sub-rectangle `[x0..x1, y0..y1]` for `TextureHandle::set_partial`.
+    pub fn copy_sub_rgba(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> Vec<u8> {
+        let fb_w = self.width as usize;
+        let w = x1.saturating_sub(x0);
+        let h = y1.saturating_sub(y0);
+        let row_bytes = w * 4;
+        let stride = fb_w * 4;
+        let mut out = vec![0u8; row_bytes * h];
+        for row in 0..h {
+            let src_off = (y0 + row) * stride + x0 * 4;
+            let dst_off = row * row_bytes;
+            out[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&self.rgba[src_off..src_off + row_bytes]);
+        }
+        out
     }
 
     pub fn apply_rect(&mut self, update: &GfxRectUpdate) {
@@ -96,7 +133,7 @@ impl GraphicalFramebuffer {
                     .copy_from_slice(&update.rgba[src_off..src_off + copy_bytes]);
             }
         }
-        self.dirty = true;
+        self.mark_dirty_rect(rx, ry, copy_w, copy_h);
     }
 
     pub fn apply_fdp_tiles(&mut self, desktop_w: u16, desktop_h: u16, tiles: &[FdpTileRect]) {
@@ -127,8 +164,11 @@ impl GraphicalFramebuffer {
                         .copy_from_slice(&tile.rgba[src_off..src_off + copy_bytes]);
                 }
             }
+            self.mark_dirty_rect(rx, ry, copy_w, copy_h);
         }
-        self.dirty = true;
+        if !tiles.is_empty() {
+            self.dirty = true;
+        }
     }
 }
 
@@ -216,6 +256,7 @@ pub struct FdpUiState {
     pub cursor_dirty: bool,
     pub cursor_tex: Option<egui::TextureHandle>,
     pub last_pane_phys: (u16, u16),
+    pub last_pointer_xy: Option<(u16, u16)>,
     pub pending_resize_at: Option<std::time::Instant>,
     pub last_remote_clipboard: String,
     pub show_diag_drawer: bool,
@@ -1159,7 +1200,7 @@ impl SessionManager {
                 };
                 let init_w = cfg.options.rdp_width.clamp(800, 3840);
                 let init_h = cfg.options.rdp_height.clamp(600, 2160);
-                let fps = cfg.options.fdp_fps.clamp(5, 120);
+                let fps = cfg.options.fdp_fps.clamp(5, proto_fdp::FDP_MAX_FPS);
                 let quality = cfg.options.fdp_quality.clamp(10, 100);
                 let proxy_password = self.resolve_proxy_password(cfg);
 
@@ -1365,6 +1406,7 @@ impl SessionManager {
                         cursor_dirty: false,
                         cursor_tex: None,
                         last_pane_phys: (0, 0),
+                        last_pointer_xy: None,
                         pending_resize_at: None,
                         last_remote_clipboard: String::new(),
                         show_diag_drawer: false,

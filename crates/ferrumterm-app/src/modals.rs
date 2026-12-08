@@ -232,7 +232,7 @@ impl SessionFormState {
             },
             fdp_remote_bin: s.options.fdp_remote_bin.clone().unwrap_or_default(),
             fdp_local_bin: s.options.fdp_local_bin.clone().unwrap_or_default(),
-            fdp_fps: s.options.fdp_fps.clamp(5, 120).to_string(),
+            fdp_fps: s.options.fdp_fps.clamp(5, proto_fdp::FDP_MAX_FPS).to_string(),
             fdp_quality: s.options.fdp_quality.clamp(10, 100).to_string(),
             fdp_prefer_zstd: s.options.fdp_prefer_zstd,
             syntax_highlight: s.options.syntax_highlight,
@@ -1415,7 +1415,8 @@ fn render_session_form(
                         ui.label("×");
                         ui.add(egui::TextEdit::singleline(&mut form.rdp_height).desired_width(54.0));
                         ui.label("FPS:");
-                        ui.add(egui::TextEdit::singleline(&mut form.fdp_fps).desired_width(36.0));
+                        ui.add(egui::TextEdit::singleline(&mut form.fdp_fps).desired_width(42.0))
+                            .on_hover_text("目标帧率上限 (5~165 FPS，例如 30 / 60 / 120 / 160)");
                         ui.label("画质:");
                         ui.add(egui::TextEdit::singleline(&mut form.fdp_quality).desired_width(36.0));
                         if is_fdp_ssh {
@@ -1589,7 +1590,12 @@ fn build_save_outcome(form: &SessionFormState, connect_now: bool) -> ModalOutcom
         let s = form.fdp_local_bin.trim();
         if s.is_empty() { None } else { Some(s.to_string()) }
     };
-    opts.fdp_fps = form.fdp_fps.trim().parse::<u16>().unwrap_or(30).clamp(5, 120);
+    opts.fdp_fps = form
+        .fdp_fps
+        .trim()
+        .parse::<u16>()
+        .unwrap_or(30)
+        .clamp(5, proto_fdp::FDP_MAX_FPS);
     opts.fdp_quality = form.fdp_quality.trim().parse::<u8>().unwrap_or(85).clamp(10, 100);
     opts.fdp_prefer_zstd = form.fdp_prefer_zstd;
     opts.serial_port = Some(form.serial_port.trim().to_string());

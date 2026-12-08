@@ -235,10 +235,18 @@ pub fn render_graphical_pane(
                                         request_keyframe: true,
                                     }));
                                 }
-                                let next_fps = if fdp.target_fps >= 50 { 30u16 } else { 60u16 };
+                                let next_fps = if fdp.target_fps < 60 {
+                                    60u16
+                                } else if fdp.target_fps < 120 {
+                                    120u16
+                                } else if fdp.target_fps < 160 {
+                                    160u16
+                                } else {
+                                    30u16
+                                };
                                 if ui
                                     .small_button(format!("{}FPS", fdp.target_fps))
-                                    .on_hover_text("实时切换目标帧率 (30 / 60 FPS)")
+                                    .on_hover_text("实时切换目标帧率 (30 → 60 → 120 → 160 FPS；会话设置最高支持 165 FPS)")
                                     .clicked()
                                 {
                                     fdp.target_fps = next_fps;
@@ -856,21 +864,51 @@ pub fn render_graphical_pane(
     };
 
     if gfx.dirty || gfx.texture.is_none() {
-        let img = ColorImage::from_rgba_unmultiplied(
-            [gfx.width as usize, gfx.height as usize],
-            &gfx.rgba,
-        );
-        match gfx.texture.as_mut() {
-            Some(tex) => tex.set(img, TextureOptions::LINEAR),
-            None => {
-                gfx.texture = Some(ui.ctx().load_texture(
-                    format!("gfx_{tab_id}"),
-                    img,
-                    TextureOptions::LINEAR,
-                ));
+        let fb_w = gfx.width as usize;
+        let fb_h = gfx.height as usize;
+        let make_image = |size: [usize; 2], bytes: &[u8]| {
+            if is_fdp {
+                // FDP tiles are always opaque (alpha == 255), so premultiplied RGBA is
+                // bit-identical and avoids an O(pixels) float premultiply pass at 160 FPS.
+                ColorImage::from_rgba_premultiplied(size, bytes)
+            } else {
+                ColorImage::from_rgba_unmultiplied(size, bytes)
+            }
+        };
+        let upload_full = gfx.texture.is_none()
+            || gfx.full_dirty
+            || gfx.dirty_rect.is_none_or(|(x0, y0, x1, y1)| {
+                let area = x1.saturating_sub(x0) * y1.saturating_sub(y0);
+                let total = (fb_w * fb_h).max(1);
+                area * 4 >= total * 3
+            });
+
+        if upload_full {
+            let img = make_image([fb_w, fb_h], &gfx.rgba);
+            match gfx.texture.as_mut() {
+                Some(tex) => tex.set(img, TextureOptions::LINEAR),
+                None => {
+                    gfx.texture = Some(ui.ctx().load_texture(
+                        format!("gfx_{tab_id}"),
+                        img,
+                        TextureOptions::LINEAR,
+                    ));
+                }
+            }
+        } else if let Some((x0, y0, x1, y1)) = gfx.dirty_rect {
+            let sub_w = x1.saturating_sub(x0);
+            let sub_h = y1.saturating_sub(y0);
+            if sub_w > 0 && sub_h > 0 {
+                let sub_rgba = gfx.copy_sub_rgba(x0, y0, x1, y1);
+                let sub_img = make_image([sub_w, sub_h], &sub_rgba);
+                if let Some(tex) = gfx.texture.as_mut() {
+                    tex.set_partial([x0, y0], sub_img, TextureOptions::LINEAR);
+                }
             }
         }
         gfx.dirty = false;
+        gfx.full_dirty = false;
+        gfx.dirty_rect = None;
     }
 
     let avail = ui.available_size();
@@ -1028,7 +1066,13 @@ pub fn render_graphical_pane(
             let (rx, ry) = to_remote_xy(pos);
             let now = Instant::now();
             let move_min_interval = if is_fdp {
-                Duration::from_millis(12)
+                let target_fps = tab
+                    .fdp
+                    .as_ref()
+                    .map(|f| f.target_fps.max(30))
+                    .unwrap_or(60);
+                let us = (1_000_000u64 / u64::from(target_fps)).clamp(4_000, 12_000);
+                Duration::from_micros(us)
             } else {
                 Duration::from_millis(16)
             };
@@ -1051,10 +1095,18 @@ pub fn render_graphical_pane(
 
             if tab.protocol == ProtocolKind::FerrumDesk {
                 let disp_id = tab.fdp.as_ref().map(|f| f.active_display_id).unwrap_or(0);
+                let pointer_changed = tab
+                    .fdp
+                    .as_ref()
+                    .map(|f| f.last_pointer_xy != Some((rx, ry)))
+                    .unwrap_or(true);
                 let mut sent_move = false;
-                if allow_move {
+                if allow_move && pointer_changed {
                     if let Some(r) = tab.rdp.as_mut() {
                         r.last_mouse_sent = now;
+                    }
+                    if let Some(f) = tab.fdp.as_mut() {
+                        f.last_pointer_xy = Some((rx, ry));
                     }
                     pending_fdp_cmds.push(FdpInputCmd::PointerMove {
                         display_id: disp_id,
@@ -1078,6 +1130,9 @@ pub fn render_graphical_pane(
                             egui::PointerButton::Extra2 => FdpMouseButton::Forward,
                         };
                         if !sent_move {
+                            if let Some(f) = tab.fdp.as_mut() {
+                                f.last_pointer_xy = Some((rx, ry));
+                            }
                             pending_fdp_cmds.push(FdpInputCmd::PointerMove {
                                 display_id: disp_id,
                                 x: rx as i16,
