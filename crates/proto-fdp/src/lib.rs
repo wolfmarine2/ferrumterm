@@ -25,8 +25,8 @@ use fdp_protocol::{
 use proto_ssh::{connect_tcp_maybe_via_proxy, open_ssh_exec_stdio, SshConnectTarget};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, Mutex};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, Mutex};
 
 /// Decoded RGBA8888 dirty tile rectangle ready for direct blit into FerrumTerm's `GraphicalFramebuffer`.
 #[derive(Debug, Clone)]
@@ -353,197 +353,269 @@ impl FdpSessionHandle {
         let _ = event_tx.send(FdpClientEvent::Connected(server_hello.clone())).await;
 
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<FdpInputCmd>(256);
+        let (wire_tx, mut wire_rx) = mpsc::channel::<FdpMessage>(256);
+        let (user_close_tx, user_close_rx) = oneshot::channel::<()>();
         let server_hello_ret = server_hello.clone();
         let stderr_tail_handle = stderr_tail.clone();
 
-        tokio::spawn(async move {
+        // 1. Dedicated writer task: serializes every outbound FDP frame completely without
+        //    ever cancelling an in-flight write_all/flush.
+        let writer_task = tokio::spawn(async move {
+            while let Some(msg) = wire_rx.recv().await {
+                let is_disconnect = matches!(msg, FdpMessage::Disconnect { .. });
+                if write_message(&mut writer, &msg).await.is_err() {
+                    break;
+                }
+                if is_disconnect {
+                    let _ = writer.shutdown().await;
+                    break;
+                }
+            }
+        });
+
+        // 2. Dedicated command-to-wire pump: translates UI input commands into FdpMessages.
+        let cmd_wire_tx = wire_tx.clone();
+        let cmd_task = tokio::spawn(async move {
             let mut clipboard_seq: u64 = 0;
+            loop {
+                let Some(cmd) = cmd_rx.recv().await else {
+                    let _ = cmd_wire_tx
+                        .send(FdpMessage::Disconnect {
+                            reason: "client closed".into(),
+                        })
+                        .await;
+                    let _ = user_close_tx.send(());
+                    break;
+                };
+                let wire_msg = match cmd {
+                    FdpInputCmd::Close => {
+                        let _ = cmd_wire_tx
+                            .send(FdpMessage::Disconnect {
+                                reason: "user disconnect".into(),
+                            })
+                            .await;
+                        let _ = user_close_tx.send(());
+                        break;
+                    }
+                    FdpInputCmd::PointerMove {
+                        display_id,
+                        x,
+                        y,
+                        display_width,
+                        display_height,
+                    } => {
+                        let norm_x = if display_width > 1 {
+                            ((u32::from(x.max(0) as u16) * 65535) / u32::from(display_width - 1))
+                                .min(65535) as u16
+                        } else {
+                            0
+                        };
+                        let norm_y = if display_height > 1 {
+                            ((u32::from(y.max(0) as u16) * 65535) / u32::from(display_height - 1))
+                                .min(65535) as u16
+                        } else {
+                            0
+                        };
+                        FdpMessage::PointerMove(PointerMove {
+                            display_id,
+                            x,
+                            y,
+                            normalized_x: norm_x,
+                            normalized_y: norm_y,
+                        })
+                    }
+                    FdpInputCmd::PointerButton { button, pressed } => {
+                        FdpMessage::PointerButton(PointerButton { button, pressed })
+                    }
+                    FdpInputCmd::PointerScroll { dx, dy, smooth } => {
+                        FdpMessage::PointerScroll(PointerScroll { dx, dy, smooth })
+                    }
+                    FdpInputCmd::Key {
+                        keysym,
+                        evdev_keycode,
+                        pressed,
+                        modifiers,
+                    } => FdpMessage::KeyEvent(KeyEvent {
+                        keysym,
+                        evdev_keycode,
+                        pressed,
+                        modifiers,
+                    }),
+                    FdpInputCmd::TextInput(text) => {
+                        if text.is_empty() {
+                            continue;
+                        }
+                        FdpMessage::TextInput(TextInput { text })
+                    }
+                    FdpInputCmd::Resize {
+                        display_id,
+                        width,
+                        height,
+                        scale_millifactor,
+                    } => FdpMessage::ResizeRequest(ResizeRequest {
+                        display_id,
+                        width,
+                        height,
+                        scale_millifactor,
+                    }),
+                    FdpInputCmd::SelectDisplay(display_id) => {
+                        FdpMessage::SelectDisplay(SelectDisplay { display_id })
+                    }
+                    FdpInputCmd::QualityHint(hint) => FdpMessage::QualityHint(hint),
+                    FdpInputCmd::ClipboardText(text) => {
+                        clipboard_seq += 1;
+                        FdpMessage::ClipboardUpdate(ClipboardUpdate {
+                            mime_type: "text/plain;charset=utf-8".into(),
+                            sequence: clipboard_seq,
+                            data: text.into_bytes(),
+                        })
+                    }
+                };
+                if cmd_wire_tx.send(wire_msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // 3. Dedicated sequential reader task: `read_message(&mut reader)` uses `read_exact`
+        //    which is NOT cancel-safe, so it MUST run in its own uninterrupted loop rather than
+        //    inside a `tokio::select!` alongside `cmd_rx.recv()`!
+        let reader_wire_tx = wire_tx;
+        let reader_task = tokio::spawn(async move {
             let mut close_err: Option<String> = None;
 
             loop {
-                tokio::select! {
-                    biased;
-                    cmd = cmd_rx.recv() => {
-                        let Some(cmd) = cmd else {
-                            let _ = write_message(&mut writer, &FdpMessage::Disconnect { reason: "client closed".into() }).await;
-                            break;
-                        };
-                        match cmd {
-                            FdpInputCmd::Close => {
-                                let _ = write_message(&mut writer, &FdpMessage::Disconnect { reason: "user disconnect".into() }).await;
-                                break;
-                            }
-                            FdpInputCmd::PointerMove { display_id, x, y, display_width, display_height } => {
-                                let norm_x = if display_width > 1 {
-                                    ((u32::from(x.max(0) as u16) * 65535) / u32::from(display_width - 1)).min(65535) as u16
-                                } else { 0 };
-                                let norm_y = if display_height > 1 {
-                                    ((u32::from(y.max(0) as u16) * 65535) / u32::from(display_height - 1)).min(65535) as u16
-                                } else { 0 };
-                                if write_message(&mut writer, &FdpMessage::PointerMove(PointerMove {
-                                    display_id, x, y, normalized_x: norm_x, normalized_y: norm_y,
-                                })).await.is_err() {
-                                    break;
-                                }
-                            }
-                            FdpInputCmd::PointerButton { button, pressed } => {
-                                if write_message(&mut writer, &FdpMessage::PointerButton(PointerButton { button, pressed })).await.is_err() {
-                                    break;
-                                }
-                            }
-                            FdpInputCmd::PointerScroll { dx, dy, smooth } => {
-                                if write_message(&mut writer, &FdpMessage::PointerScroll(PointerScroll { dx, dy, smooth })).await.is_err() {
-                                    break;
-                                }
-                            }
-                            FdpInputCmd::Key { keysym, evdev_keycode, pressed, modifiers } => {
-                                if write_message(&mut writer, &FdpMessage::KeyEvent(KeyEvent {
-                                    keysym, evdev_keycode, pressed, modifiers,
-                                })).await.is_err() {
-                                    break;
-                                }
-                            }
-                            FdpInputCmd::TextInput(text) => {
-                                if !text.is_empty() {
-                                    if write_message(&mut writer, &FdpMessage::TextInput(TextInput { text })).await.is_err() {
-                                        break;
+                match read_message(&mut reader).await {
+                    Ok(FdpMessage::FrameUpdate(update)) => {
+                        let t0 = Instant::now();
+                        let mut tiles = Vec::with_capacity(update.tiles.len());
+                        for tile in &update.tiles {
+                            match decode_tile_bgra(tile) {
+                                Ok(mut px) => {
+                                    // Convert wire BGRA8888 -> straight RGBA8888 in-place!
+                                    for chunk in px.chunks_exact_mut(4) {
+                                        chunk.swap(0, 2);
+                                        chunk[3] = 255;
                                     }
+                                    tiles.push(FdpTileRect {
+                                        display_id: update.display_id,
+                                        x: tile.x,
+                                        y: tile.y,
+                                        width: tile.width,
+                                        height: tile.height,
+                                        desktop_w: update.width,
+                                        desktop_h: update.height,
+                                        rgba: px,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = event_tx
+                                        .send(FdpClientEvent::Notice {
+                                            fatal: false,
+                                            message: format!("瓦片解码失败: {e}"),
+                                        })
+                                        .await;
                                 }
                             }
-                            FdpInputCmd::Resize { display_id, width, height, scale_millifactor } => {
-                                if write_message(&mut writer, &FdpMessage::ResizeRequest(ResizeRequest {
-                                    display_id, width, height, scale_millifactor,
-                                })).await.is_err() {
-                                    break;
-                                }
-                            }
-                            FdpInputCmd::SelectDisplay(display_id) => {
-                                if write_message(&mut writer, &FdpMessage::SelectDisplay(SelectDisplay { display_id })).await.is_err() {
-                                    break;
-                                }
-                            }
-                            FdpInputCmd::QualityHint(hint) => {
-                                if write_message(&mut writer, &FdpMessage::QualityHint(hint)).await.is_err() {
-                                    break;
-                                }
-                            }
-                            FdpInputCmd::ClipboardText(text) => {
-                                clipboard_seq += 1;
-                                if write_message(&mut writer, &FdpMessage::ClipboardUpdate(ClipboardUpdate {
-                                    mime_type: "text/plain;charset=utf-8".into(),
-                                    sequence: clipboard_seq,
-                                    data: text.into_bytes(),
-                                })).await.is_err() {
-                                    break;
-                                }
+                        }
+                        let decode_us = t0.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+                        let _ = reader_wire_tx
+                            .send(FdpMessage::FrameAck(FrameAck {
+                                frame_id: update.frame_id,
+                                decode_time_us: decode_us,
+                            }))
+                            .await;
+                        if !tiles.is_empty() || update.full_frame {
+                            if event_tx
+                                .send(FdpClientEvent::TileBatch {
+                                    display_id: update.display_id,
+                                    desktop_w: update.width,
+                                    desktop_h: update.height,
+                                    tiles,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
                             }
                         }
                     }
-                    msg_res = read_message(&mut reader) => {
-                        match msg_res {
-                            Ok(FdpMessage::FrameUpdate(update)) => {
-                                let t0 = Instant::now();
-                                let mut tiles = Vec::with_capacity(update.tiles.len());
-                                for tile in &update.tiles {
-                                    match decode_tile_bgra(tile) {
-                                        Ok(mut px) => {
-                                            // Convert wire BGRA8888 -> straight RGBA8888 in-place!
-                                            for chunk in px.chunks_exact_mut(4) {
-                                                chunk.swap(0, 2);
-                                                chunk[3] = 255;
-                                            }
-                                            tiles.push(FdpTileRect {
-                                                display_id: update.display_id,
-                                                x: tile.x,
-                                                y: tile.y,
-                                                width: tile.width,
-                                                height: tile.height,
-                                                desktop_w: update.width,
-                                                desktop_h: update.height,
-                                                rgba: px,
-                                            });
-                                        }
-                                        Err(e) => {
-                                            let _ = event_tx.send(FdpClientEvent::Notice {
-                                                fatal: false,
-                                                message: format!("瓦片解码失败: {e}"),
-                                            }).await;
-                                        }
-                                    }
-                                }
-                                let decode_us = t0.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
-                                let _ = write_message(&mut writer, &FdpMessage::FrameAck(FrameAck {
-                                    frame_id: update.frame_id,
-                                    decode_time_us: decode_us,
-                                })).await;
-                                if !tiles.is_empty() || update.full_frame {
-                                    if event_tx.send(FdpClientEvent::TileBatch {
-                                        display_id: update.display_id,
-                                        desktop_w: update.width,
-                                        desktop_h: update.height,
-                                        tiles,
-                                    }).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                            Ok(FdpMessage::CursorUpdate(cur)) => {
-                                let _ = event_tx.send(FdpClientEvent::Cursor(cur)).await;
-                            }
-                            Ok(FdpMessage::DisplayTopology(topo)) => {
-                                let _ = event_tx.send(FdpClientEvent::Topology(topo)).await;
-                            }
-                            Ok(FdpMessage::ClipboardUpdate(cb)) => {
-                                if cb.mime_type.starts_with("text/") {
-                                    if let Ok(text) = String::from_utf8(cb.data) {
-                                        let _ = event_tx.send(FdpClientEvent::ClipboardText(text)).await;
-                                    }
-                                }
-                            }
-                            Ok(FdpMessage::ServerStats(stats)) => {
-                                let _ = event_tx.send(FdpClientEvent::Stats(stats)).await;
-                            }
-                            Ok(FdpMessage::Ping(p)) => {
-                                let _ = write_message(&mut writer, &FdpMessage::Pong(p)).await;
-                            }
-                            Ok(FdpMessage::ErrorNotice(err)) => {
-                                let fatal = err.fatal;
-                                let msg = format!("FerrumDesk ({}): {}", err.code, err.message);
-                                let _ = event_tx.send(FdpClientEvent::Notice { fatal, message: msg.clone() }).await;
-                                if fatal {
-                                    close_err = Some(msg);
-                                    break;
-                                }
-                            }
-                            Ok(FdpMessage::Disconnect { reason }) => {
-                                if !reason.is_empty() {
-                                    close_err = Some(format!("远端已断开: {reason}"));
-                                }
-                                break;
-                            }
-                            Ok(_) => {}
-                            Err(fdp_protocol::ProtocolError::ConnectionClosed) => {
-                                if let Some(ref st) = stderr_tail {
-                                    let diag = st.lock().await.trim().to_string();
-                                    if !diag.is_empty() {
-                                        close_err = Some(format!("连接关闭: {diag}"));
-                                    }
-                                }
-                                break;
-                            }
-                            Err(e) => {
-                                close_err = Some(
-                                    append_stderr(anyhow!("FDP 协议流异常: {e}"), stderr_tail.as_ref())
-                                        .await
-                                        .to_string(),
-                                );
-                                break;
+                    Ok(FdpMessage::CursorUpdate(cur)) => {
+                        let _ = event_tx.send(FdpClientEvent::Cursor(cur)).await;
+                    }
+                    Ok(FdpMessage::DisplayTopology(topo)) => {
+                        let _ = event_tx.send(FdpClientEvent::Topology(topo)).await;
+                    }
+                    Ok(FdpMessage::ClipboardUpdate(cb)) => {
+                        if cb.mime_type.starts_with("text/") {
+                            if let Ok(text) = String::from_utf8(cb.data) {
+                                let _ = event_tx.send(FdpClientEvent::ClipboardText(text)).await;
                             }
                         }
+                    }
+                    Ok(FdpMessage::ServerStats(stats)) => {
+                        let _ = event_tx.send(FdpClientEvent::Stats(stats)).await;
+                    }
+                    Ok(FdpMessage::Ping(p)) => {
+                        let _ = reader_wire_tx.send(FdpMessage::Pong(p)).await;
+                    }
+                    Ok(FdpMessage::ErrorNotice(err)) => {
+                        let fatal = err.fatal;
+                        let msg = format!("FerrumDesk ({}): {}", err.code, err.message);
+                        let _ = event_tx
+                            .send(FdpClientEvent::Notice {
+                                fatal,
+                                message: msg.clone(),
+                            })
+                            .await;
+                        if fatal {
+                            close_err = Some(msg);
+                            break;
+                        }
+                    }
+                    Ok(FdpMessage::Disconnect { reason }) => {
+                        if !reason.is_empty() {
+                            close_err = Some(format!("远端已断开: {reason}"));
+                        }
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(fdp_protocol::ProtocolError::ConnectionClosed) => {
+                        if let Some(ref st) = stderr_tail {
+                            let diag = st.lock().await.trim().to_string();
+                            if !diag.is_empty() {
+                                close_err = Some(format!("连接关闭: {diag}"));
+                            }
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        close_err = Some(
+                            append_stderr(anyhow!("FDP 协议流异常: {e}"), stderr_tail.as_ref())
+                                .await
+                                .to_string(),
+                        );
+                        break;
                     }
                 }
             }
 
+            close_err
+        });
+
+        // 4. Session lifecycle supervisor: waits for the reader to finish (or for an explicit
+        //    user Close after the Disconnect frame flushes) and invokes `on_close` exactly once.
+        tokio::spawn(async move {
+            let reader_abort = reader_task.abort_handle();
+            let close_err = tokio::select! {
+                res = reader_task => res.ok().flatten(),
+                _ = user_close_rx => {
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), writer_task).await;
+                    reader_abort.abort();
+                    None
+                }
+            };
+            cmd_task.abort();
             on_close(close_err);
         });
 
@@ -795,6 +867,168 @@ mod tests {
         handle.try_send(FdpInputCmd::TextInput("中文输入".into()));
         srv.await.unwrap();
         handle.close();
+    }
+
+    #[tokio::test]
+    async fn fdp_concurrent_chunked_frames_and_input_never_desyncs_magic() {
+        use fdp_protocol::EncodedTile;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (mut r, mut w) = tokio::io::split(sock);
+            let hello = read_message(&mut r).await.unwrap();
+            assert!(matches!(hello, FdpMessage::ClientHello(_)));
+
+            let sh = ServerHello {
+                protocol_major: FDP_VERSION_MAJOR,
+                protocol_minor: FDP_VERSION_MINOR,
+                server_name: "ferrumd-mock/0.1.2".into(),
+                backend_name: "wayland-portal-pipewire".into(),
+                desktop_env: "GNOME".into(),
+                display_server: "Wayland".into(),
+                hostname: "ubuntu-wayland".into(),
+                os_pretty_name: "Ubuntu 26.04 LTS".into(),
+                negotiated_codecs: CodecId::default_pure_rust(),
+                negotiated_capabilities: Capabilities::all_standard(),
+                tile_size: 64,
+                displays: vec![DisplayInfo {
+                    id: 0,
+                    name: "Portal-PipeWire-1".into(),
+                    x: 0,
+                    y: 0,
+                    width: 256,
+                    height: 256,
+                    scale_millifactor: 1000,
+                    refresh_mhz: 60000,
+                    is_primary: true,
+                }],
+                auth_required: false,
+            };
+            write_message(&mut w, &FdpMessage::ServerHello(sh)).await.unwrap();
+
+            // Concurrently drain incoming client PointerMove/FrameAck messages
+            let reader_drain = tokio::spawn(async move {
+                let mut moves = 0usize;
+                while let Ok(msg) = read_message(&mut r).await {
+                    match msg {
+                        FdpMessage::PointerMove(_) => moves += 1,
+                        FdpMessage::Disconnect { .. } => break,
+                        _ => {}
+                    }
+                }
+                moves
+            });
+
+            // Drip-feed 8 large raw-encoded FrameUpdates in tiny 257-byte TCP chunks with
+            // explicit yields so the client's `read_message` suspends mid-payload hundreds of
+            // times while concurrent `PointerMove` commands are sent.
+            for fid in 1..=8u64 {
+                let tile = EncodedTile {
+                    x: 0,
+                    y: 0,
+                    width: 64,
+                    height: 64,
+                    codec: CodecId::Raw,
+                    data: vec![(fid as u8).wrapping_mul(31); 64 * 64 * 4],
+                };
+                let frame = FdpMessage::FrameUpdate(FrameUpdate {
+                    frame_id: fid,
+                    timestamp_us: fid * 16_000,
+                    display_id: 0,
+                    width: 256,
+                    height: 256,
+                    full_frame: fid == 1,
+                    tiles: vec![tile],
+                });
+                let mut wire = Vec::new();
+                write_message(&mut wire, &frame).await.unwrap();
+                for chunk in wire.chunks(257) {
+                    w.write_all(chunk).await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+                w.flush().await.unwrap();
+            }
+
+            let moves = reader_drain.await.unwrap();
+            assert!(moves >= 50, "expected >= 50 PointerMove frames, got {moves}");
+        });
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(64);
+        let close_err_slot = Arc::new(std::sync::Mutex::new(None::<String>));
+        let close_err_cb = Arc::clone(&close_err_slot);
+
+        let handle = FdpSessionHandle::connect(
+            FdpConnectConfig {
+                client_name: "FerrumTerm-Test/0.1.5".into(),
+                transport: FdpTransport::Tcp {
+                    host: "127.0.0.1".into(),
+                    port,
+                    auth_token: None,
+                    proxy_type: ProxyType::None,
+                    proxy_host: None,
+                    proxy_port: 0,
+                    proxy_username: None,
+                    proxy_password: None,
+                },
+                preferred_fps: 60,
+                preferred_quality: 85,
+                initial_width: 0,
+                initial_height: 0,
+            },
+            ev_tx,
+            Box::new(move |err| {
+                *close_err_cb.lock().unwrap() = err;
+            }),
+        )
+        .await
+        .expect("FDP TCP connect failed");
+
+        // Spam 120 concurrent PointerMove inputs while chunked frames stream in
+        let spam_cmd_tx = handle.cmd_tx.clone();
+        let spammer = tokio::spawn(async move {
+            for i in 0..120u16 {
+                let _ = spam_cmd_tx
+                    .send(FdpInputCmd::PointerMove {
+                        display_id: 0,
+                        x: (i * 2) as i16,
+                        y: (i * 2) as i16,
+                        display_width: 256,
+                        display_height: 256,
+                    })
+                    .await;
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut received_batches = 0usize;
+        while received_batches < 8 {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), ev_rx.recv())
+                .await
+                .expect("timed out waiting for chunked FrameUpdate")
+            {
+                Some(FdpClientEvent::TileBatch { tiles, .. }) => {
+                    assert_eq!(tiles.len(), 1);
+                    received_batches += 1;
+                }
+                Some(FdpClientEvent::Notice { fatal: true, message }) => {
+                    panic!("unexpected fatal protocol notice: {message}");
+                }
+                Some(_) => {}
+                None => panic!("event channel closed early after {received_batches} frames"),
+            }
+        }
+        spammer.await.unwrap();
+        handle.close();
+        srv.await.unwrap();
+
+        let final_err = close_err_slot.lock().unwrap().clone();
+        assert!(
+            final_err.is_none(),
+            "expected clean close without protocol desync, got: {final_err:?}"
+        );
     }
 
     #[test]

@@ -988,7 +988,21 @@ pub fn render_graphical_pane(
         ui.make_persistent_id(("gfx_input", tab_id)),
         Sense::click_and_drag(),
     );
-    if remote_cursor_rendered && interact_resp.hovered() && !modal_open && !egui::Popup::is_any_open(ui.ctx()) {
+    // Hide the local Windows cursor over the active remote screen whenever the remote side
+    // already renders its own cursor (either via FDP `CursorUpdate` sprites on X11/Xvfb, or
+    // embedded directly inside the PipeWire/DRM video stream on Wayland GNOME/KDE/wlroots)
+    // so users never see two overlapping mouse cursors!
+    let embedded_remote_cursor = is_fdp
+        && tab.status == SessionStatus::Active
+        && tab.error.is_none()
+        && tab.fdp.as_ref().is_some_and(|f| {
+            f.backend_name.contains("wayland") || f.backend_name.contains("drm")
+        });
+    if (remote_cursor_rendered || embedded_remote_cursor)
+        && interact_resp.hovered()
+        && !modal_open
+        && !egui::Popup::is_any_open(ui.ctx())
+    {
         ui.ctx().set_cursor_icon(egui::CursorIcon::None);
     }
     let focus_id = ui.make_persistent_id(("gfx_focus", tab_id));
@@ -1009,10 +1023,15 @@ pub fn render_graphical_pane(
         if let Some(pos) = interact_resp.hover_pos() {
             let (rx, ry) = to_remote_xy(pos);
             let now = Instant::now();
+            let move_min_interval = if is_fdp {
+                Duration::from_millis(12)
+            } else {
+                Duration::from_millis(16)
+            };
             let allow_move = tab
                 .rdp
                 .as_ref()
-                .map(|r| now.duration_since(r.last_mouse_sent) >= Duration::from_millis(16))
+                .map(|r| now.duration_since(r.last_mouse_sent) >= move_min_interval)
                 .unwrap_or(true);
 
             let (l_down, m_down, r_down, scroll_delta, events) = ui.input(|i| {
