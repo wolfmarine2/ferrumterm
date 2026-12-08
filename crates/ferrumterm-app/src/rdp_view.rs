@@ -875,7 +875,7 @@ pub fn render_graphical_pane(
 
     let avail = ui.available_size();
     let (outer_rect, _) =
-        ui.allocate_exact_size(Vec2::new(avail.x.max(40.0), avail.y.max(40.0)), Sense::hover());
+        ui.allocate_exact_size(Vec2::new(avail.x.max(40.0), avail.y.max(40.0)), Sense::empty());
     ui.painter().rect_filled(outer_rect, CornerRadius::ZERO, BG_ROOT);
 
     // Track pane physical pixels for FerrumDesk auto-resize (debounced 400ms)
@@ -1019,8 +1019,12 @@ pub fn render_graphical_pane(
     };
 
     if !modal_open && !egui::Popup::is_any_open(ui.ctx()) {
-        // Mouse events
-        if let Some(pos) = interact_resp.hover_pos() {
+        // Mouse events: honor both hover_pos and interact_pointer_pos so drags and moves right
+        // up to the 1px right/bottom fullscreen edges never stall or drop!
+        let pointer_pos = interact_resp
+            .hover_pos()
+            .or_else(|| interact_resp.interact_pointer_pos());
+        if let Some(pos) = pointer_pos {
             let (rx, ry) = to_remote_xy(pos);
             let now = Instant::now();
             let move_min_interval = if is_fdp {
