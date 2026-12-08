@@ -196,10 +196,13 @@ pub struct FdpUiState {
     pub transport: String,
     pub backend_name: String,
     pub desktop_env: String,
+    pub display_server: String,
     pub hostname: String,
     pub os_pretty_name: String,
     pub displays: Vec<DisplayInfo>,
     pub active_display_id: u32,
+    pub supports_dynamic_resize: bool,
+    pub is_virtual_session: bool,
     pub target_fps: u16,
     pub quality: u8,
     pub lossless_text: bool,
@@ -215,6 +218,8 @@ pub struct FdpUiState {
     pub last_pane_phys: (u16, u16),
     pub pending_resize_at: Option<std::time::Instant>,
     pub last_remote_clipboard: String,
+    pub show_diag_drawer: bool,
+    pub all_black_frames: u32,
 }
 
 pub struct EditorTabState {
@@ -1191,13 +1196,17 @@ impl SessionManager {
                     }
                 };
 
+                // Per FDP v1 spec, initial_width/height = 0 preserves the server's native desktop
+                // resolution! Only send an explicit initial size when requesting a virtual session
+                // so we never mutate a physical Linux monitor's XRandR CRTC during handshake.
+                let want_virtual = cfg.options.fdp_backend.eq_ignore_ascii_case("virtual");
                 let fdp_cfg = FdpConnectConfig {
                     client_name: format!("FerrumTerm/{}", env!("CARGO_PKG_VERSION")),
                     transport,
                     preferred_fps: fps,
                     preferred_quality: quality,
-                    initial_width: init_w,
-                    initial_height: init_h,
+                    initial_width: if want_virtual { init_w } else { 0 },
+                    initial_height: if want_virtual { init_h } else { 0 },
                 };
 
                 let ev_tx = self.event_tx.clone();
@@ -1316,7 +1325,7 @@ impl SessionManager {
                         domain: None,
                         detached: false,
                         bar_hidden: false,
-                        auto_fit: true,
+                        auto_fit: want_virtual,
                         zoom_percent: 100,
                         desktop_w: init_w as u32,
                         desktop_h: init_h as u32,
@@ -1335,10 +1344,13 @@ impl SessionManager {
                         transport: transport_label,
                         backend_name: cfg.options.fdp_backend.clone(),
                         desktop_env: String::new(),
+                        display_server: String::new(),
                         hostname: cfg.host.clone(),
                         os_pretty_name: String::new(),
                         displays: Vec::new(),
                         active_display_id: 0,
+                        supports_dynamic_resize: want_virtual,
+                        is_virtual_session: want_virtual,
                         target_fps: fps,
                         quality,
                         lossless_text: true,
@@ -1354,6 +1366,8 @@ impl SessionManager {
                         last_pane_phys: (0, 0),
                         pending_resize_at: None,
                         last_remote_clipboard: String::new(),
+                        show_diag_drawer: false,
+                        all_black_frames: 0,
                     }),
                     gfx: Some(GraphicalFramebuffer::new(init_w, init_h)),
                     editor: None,

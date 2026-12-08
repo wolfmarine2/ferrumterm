@@ -197,6 +197,7 @@ pub fn build_ferrumd_exec_command(
 pub struct FdpSessionHandle {
     cmd_tx: mpsc::Sender<FdpInputCmd>,
     pub server_hello: ServerHello,
+    stderr_tail: Option<Arc<Mutex<String>>>,
 }
 
 impl FdpSessionHandle {
@@ -353,6 +354,7 @@ impl FdpSessionHandle {
 
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<FdpInputCmd>(256);
         let server_hello_ret = server_hello.clone();
+        let stderr_tail_handle = stderr_tail.clone();
 
         tokio::spawn(async move {
             let mut clipboard_seq: u64 = 0;
@@ -548,7 +550,15 @@ impl FdpSessionHandle {
         Ok(Self {
             cmd_tx,
             server_hello: server_hello_ret,
+            stderr_tail: stderr_tail_handle,
         })
+    }
+
+    pub fn stderr_snapshot(&self) -> String {
+        self.stderr_tail
+            .as_ref()
+            .and_then(|st| st.try_lock().ok().map(|g| g.clone()))
+            .unwrap_or_default()
     }
 
     pub fn try_send(&self, cmd: FdpInputCmd) {

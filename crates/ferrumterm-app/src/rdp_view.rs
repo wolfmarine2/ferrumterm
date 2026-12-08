@@ -160,24 +160,26 @@ pub fn render_graphical_pane(
                                 .on_hover_text("窗口大小改变时自动重算远程分辨率和 HiDPI 缩放");
                         } else if is_fdp {
                             if let Some(fdp) = fdp_opt.as_deref_mut() {
-                                if ui
-                                    .small_button("自适应窗口")
-                                    .on_hover_text("立即向远端 FerrumDesk 发送 ResizeRequest 适配当前窗口分辨率")
-                                    .clicked()
-                                {
-                                    let (pw, ph) = fdp.last_pane_phys;
-                                    let tw = ((pw.max(640) as u32) & !1).clamp(640, 3840) as u16;
-                                    let th = ((ph.max(480) as u32) & !1).clamp(480, 2160) as u16;
-                                    let scale = (ui.ctx().pixels_per_point() * 1000.0).round().clamp(1000.0, 3000.0) as u32;
-                                    pending_fdp_cmds.push(FdpInputCmd::Resize {
-                                        display_id: fdp.active_display_id,
-                                        width: tw,
-                                        height: th,
-                                        scale_millifactor: scale,
-                                    });
+                                if fdp.supports_dynamic_resize {
+                                    if ui
+                                        .small_button("自适应窗口")
+                                        .on_hover_text("立即向远端 FerrumDesk 发送 ResizeRequest 适配当前窗口分辨率")
+                                        .clicked()
+                                    {
+                                        let (pw, ph) = fdp.last_pane_phys;
+                                        let tw = ((pw.max(640) as u32) & !1).clamp(640, 3840) as u16;
+                                        let th = ((ph.max(480) as u32) & !1).clamp(480, 2160) as u16;
+                                        let scale = (ui.ctx().pixels_per_point() * 1000.0).round().clamp(1000.0, 3000.0) as u32;
+                                        pending_fdp_cmds.push(FdpInputCmd::Resize {
+                                            display_id: fdp.active_display_id,
+                                            width: tw,
+                                            height: th,
+                                            scale_millifactor: scale,
+                                        });
+                                    }
+                                    ui.checkbox(&mut rdp.auto_fit, "自动适配")
+                                        .on_hover_text("窗口尺寸改变时自动请求远端动态调整分辨率（虚拟桌面默认开启，物理桌面建议按需手动点击）");
                                 }
-                                ui.checkbox(&mut rdp.auto_fit, "自动适配")
-                                    .on_hover_text("窗口尺寸改变时自动请求远端动态调整分辨率 (XRandR / 虚拟桌面)");
 
                                 // Multi-monitor switcher when remote reports 2+ displays
                                 if fdp.displays.len() > 1 {
@@ -277,6 +279,8 @@ pub fn render_graphical_pane(
                                         }
                                     }
                                 }
+                                ui.toggle_value(&mut fdp.show_diag_drawer, "诊断")
+                                    .on_hover_text("查看远端 ferrumd 后端、桌面环境及实时 stderr 诊断日志");
                             }
                         }
 
@@ -505,6 +509,96 @@ pub fn render_graphical_pane(
             .show(ui, |ui| {
                 ui.label(RichText::new(format!("⚠ {err}")).color(RED).size(12.5));
             });
+    }
+
+    // FerrumDesk live diagnostics drawer & all-black frame helper banner
+    if is_fdp {
+        let stderr_text = match &tab.backend {
+            crate::session_mgr::SessionBackend::FerrumDesk(h) => h.stderr_snapshot(),
+            _ => String::new(),
+        };
+        if let Some(fdp) = tab.fdp.as_mut() {
+            if fdp.all_black_frames >= 2 && tab.status == SessionStatus::Active {
+                let hint = if fdp.backend_name.contains("virtual") {
+                    format!(
+                        "远端当前运行在无头虚拟桌面 ({}) 且画面为纯黑：请检查远端是否已安装桌面环境/终端（如 xfce4 / openbox / xterm），或将远端 ferrumd 升级至最新版。",
+                        fdp.backend_name
+                    )
+                } else if fdp.backend_name.starts_with("x11") {
+                    format!(
+                        "远端当前后端为 {}（{} / {}）且画面为纯黑：可能是误连到 Wayland 下的 Xwayland，或远端 X11 屏幕锁屏/息屏、旧版 ferrumd 缩放重置了 CRTC。",
+                        fdp.backend_name, fdp.display_server, fdp.desktop_env
+                    )
+                } else {
+                    format!(
+                        "远端当前后端为 {}（{} / {}）且画面为纯黑，请点击右侧「诊断」查看 ferrumd 日志。",
+                        fdp.backend_name, fdp.display_server, fdp.desktop_env
+                    )
+                };
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(52, 38, 12))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(146, 102, 24)))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(format!("ℹ {hint}")).color(AMBER).size(11.5));
+                            if !fdp.show_diag_drawer && ui.small_button("查看 ferrumd 日志").clicked() {
+                                fdp.show_diag_drawer = true;
+                            }
+                        });
+                    });
+            }
+
+            if fdp.show_diag_drawer {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(13, 19, 31))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "FerrumDesk 诊断 — 主机: {} | 系统: {} | 后端: {} | 显示服务: {} | 桌面: {} | 动态缩放: {}",
+                                    fdp.hostname,
+                                    if fdp.os_pretty_name.is_empty() { "-" } else { fdp.os_pretty_name.as_str() },
+                                    fdp.backend_name,
+                                    if fdp.display_server.is_empty() { "-" } else { fdp.display_server.as_str() },
+                                    if fdp.desktop_env.is_empty() { "-" } else { fdp.desktop_env.as_str() },
+                                    if fdp.supports_dynamic_resize { "支持" } else { "不支持" },
+                                ))
+                                .size(11.5)
+                                .color(ACCENT),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("收起").clicked() {
+                                    fdp.show_diag_drawer = false;
+                                }
+                            });
+                        });
+                        if !stderr_text.trim().is_empty() {
+                            ui.add_space(4.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt(("fdp_diag_scroll", tab_id))
+                                .max_height(110.0)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(stderr_text.trim())
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                });
+                        } else if fdp.transport == "tcp" {
+                            ui.label(
+                                RichText::new("TCP 直连模式无 stderr 日志流；请在 Linux 端查看 ferrumd 控制台输出（可加 --log-level debug）。")
+                                    .size(11.0)
+                                    .color(TEXT_DIM),
+                            );
+                        }
+                    });
+            }
+        }
     }
 
     // 2. Viewport Content
@@ -754,13 +848,13 @@ pub fn render_graphical_pane(
             let changed = prev.0 > 0
                 && ((i32::from(prev.0) - i32::from(pw)).abs() > 14
                     || (i32::from(prev.1) - i32::from(ph)).abs() > 14);
-            if auto_fit && changed {
+            if auto_fit && fdp.supports_dynamic_resize && changed {
                 fdp.pending_resize_at = Some(Instant::now() + Duration::from_millis(400));
             }
             if let Some(when) = fdp.pending_resize_at {
                 if Instant::now() >= when {
                     fdp.pending_resize_at = None;
-                    if auto_fit && tab.status == SessionStatus::Active {
+                    if auto_fit && fdp.supports_dynamic_resize && tab.status == SessionStatus::Active {
                         let scale = (ppp * 1000.0).round().clamp(1000.0, 3000.0) as u32;
                         pending_fdp_cmds.push(FdpInputCmd::Resize {
                             display_id: fdp.active_display_id,

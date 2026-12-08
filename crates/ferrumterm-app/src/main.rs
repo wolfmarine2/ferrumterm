@@ -376,13 +376,27 @@ impl FerrumTermApp {
                                 }
                             }
                         }
+                        let supports_resize = hello
+                            .negotiated_capabilities
+                            .contains(proto_fdp::Capabilities::DYNAMIC_RESIZE);
+                        let is_virtual = hello
+                            .negotiated_capabilities
+                            .contains(proto_fdp::Capabilities::VIRTUAL_DISPLAY)
+                            || hello.backend_name.contains("virtual");
+                        if let Some(rdp) = tab.rdp.as_mut() {
+                            rdp.auto_fit = is_virtual && supports_resize;
+                        }
                         if let Some(fdp) = tab.fdp.as_mut() {
                             fdp.backend_name = hello.backend_name.clone();
                             fdp.desktop_env = hello.desktop_env.clone();
+                            fdp.display_server = hello.display_server.clone();
                             fdp.hostname = hello.hostname.clone();
                             fdp.os_pretty_name = hello.os_pretty_name.clone();
                             fdp.displays = hello.displays.clone();
                             fdp.active_display_id = primary.map(|d| d.id).unwrap_or(0);
+                            fdp.supports_dynamic_resize = supports_resize;
+                            fdp.is_virtual_session = is_virtual;
+                            fdp.all_black_frames = 0;
                         }
                         toast_msg = Some(format!(
                             "FerrumDesk 已连接: {} ({} · {})",
@@ -423,6 +437,18 @@ impl FerrumTermApp {
                         if let Some(fdp) = tab.fdp.as_mut() {
                             if fdp.active_display_id == 0 && display_id != 0 {
                                 fdp.active_display_id = display_id;
+                            }
+                            if let Some(gfx) = tab.gfx.as_ref() {
+                                let has_visible_pixel = gfx
+                                    .rgba
+                                    .chunks_exact(4)
+                                    .step_by(64)
+                                    .any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0);
+                                if has_visible_pixel {
+                                    fdp.all_black_frames = 0;
+                                } else {
+                                    fdp.all_black_frames = fdp.all_black_frames.saturating_add(1);
+                                }
                             }
                         }
                     }
