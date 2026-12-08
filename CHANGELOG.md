@@ -2,6 +2,16 @@
 
 All notable changes to **FerrumTerm** are documented in this file.
 
+## [0.1.6] - 2026-12-08
+
+### Fixed
+- **FerrumDesk (FDP v1) Concurrent Frame/Input Stream Desync (`proto-fdp`)**:
+  - Decoupled the FDP client session loop into dedicated full-duplex Reader, Writer, and Command-Pump Tokio tasks so `read_message` (`read_exact`) is never cancelled mid-frame by concurrent `PointerMove` / keyboard events inside `tokio::select!`, eliminating `invalid FDP frame magic` disconnects during active mouse movement.
+  - Added `fdp_concurrent_chunked_frames_and_input_never_desyncs_magic` stress regression test.
+- **Wayland / DRM Double Mouse Cursor & Fullscreen Edge Pointer Handling (`rdp_view`)**:
+  - Automatically hid the local Windows cursor over active Wayland / DRM embedded-cursor FerrumDesk streams (restoring it immediately when leaving the canvas, opening a modal/popup, or disconnecting) so only the single native remote cursor is shown, and tightened FDP pointer move cadence to `12ms`.
+  - Switched background `outer_rect` allocation to `Sense::empty()` and honored `hover_pos().or_else(|| interact_pointer_pos())` so pointer moves and drags right up to the 1px right/bottom fullscreen edges never drop.
+
 ## [0.1.5] - 2026-12-08
 
 ### Added
