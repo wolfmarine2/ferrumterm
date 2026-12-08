@@ -503,11 +503,33 @@ pub fn render_graphical_pane(
 
     // Error banner
     if let Some(ref err) = tab.error {
+        let err_copy = err.clone();
         egui::Frame::NONE
             .fill(Color32::from_rgb(56, 20, 26))
             .inner_margin(Margin::symmetric(10, 6))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(138, 42, 54)))
             .show(ui, |ui| {
-                ui.label(RichText::new(format!("⚠ {err}")).color(RED).size(12.5));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("⚠ 连接 / 远端诊断错误").strong().color(RED).size(12.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("复制错误").clicked() {
+                            ui.ctx().copy_text(err_copy.clone());
+                            mgr.emit_toast(crate::session_mgr::ToastLevel::Info, "已复制错误信息");
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(("tab_err_scroll", tab_id))
+                    .max_height(140.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err.as_str()).color(Color32::from_rgb(252, 180, 180)).size(11.5),
+                            )
+                            .wrap(),
+                        );
+                    });
             });
     }
 
@@ -575,6 +597,17 @@ pub fn render_graphical_pane(
                                 }
                             });
                         });
+                        if !fdp.server_notices.is_empty() {
+                            ui.add_space(4.0);
+                            for notice in &fdp.server_notices {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("• {notice}")).size(11.0).color(AMBER),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
                         if !stderr_text.trim().is_empty() {
                             ui.add_space(4.0);
                             egui::ScrollArea::vertical()
@@ -589,9 +622,9 @@ pub fn render_graphical_pane(
                                             .color(TEXT_SECONDARY),
                                     );
                                 });
-                        } else if fdp.transport == "tcp" {
+                        } else if fdp.transport == "tcp" && fdp.server_notices.is_empty() {
                             ui.label(
-                                RichText::new("TCP 直连模式无 stderr 日志流；请在 Linux 端查看 ferrumd 控制台输出（可加 --log-level debug）。")
+                                RichText::new("TCP 直连模式无 stderr 日志流；服务端回退/异常信息会直接显示于此，完整调试日志请在 Linux 端查看 ferrumd 控制台输出（可加 --log-level debug）。")
                                     .size(11.0)
                                     .color(TEXT_DIM),
                             );
@@ -806,6 +839,15 @@ pub fn render_graphical_pane(
             egui::FontId::proportional(15.0),
             AMBER,
         );
+        if is_fdp {
+            ui.painter().text(
+                egui::pos2(rect.center().x, rect.center().y + 28.0),
+                egui::Align2::CENTER_CENTER,
+                "提示：Ubuntu GNOME / KDE Wayland 首次连接时，请在远端屏幕点击「共享 / 允许」授权（记住后后续将免弹窗）",
+                egui::FontId::proportional(11.5),
+                TEXT_DIM,
+            );
+        }
         return action;
     }
 

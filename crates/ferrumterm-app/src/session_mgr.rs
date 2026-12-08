@@ -220,6 +220,7 @@ pub struct FdpUiState {
     pub last_remote_clipboard: String,
     pub show_diag_drawer: bool,
     pub all_black_frames: u32,
+    pub server_notices: Vec<String>,
 }
 
 pub struct EditorTabState {
@@ -1368,6 +1369,7 @@ impl SessionManager {
                         last_remote_clipboard: String::new(),
                         show_diag_drawer: false,
                         all_black_frames: 0,
+                        server_notices: Vec::new(),
                     }),
                     gfx: Some(GraphicalFramebuffer::new(init_w, init_h)),
                     editor: None,

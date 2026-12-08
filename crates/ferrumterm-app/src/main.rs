@@ -514,10 +514,18 @@ impl FerrumTermApp {
                     fatal,
                     message,
                 } => {
-                    if fatal {
-                        if let Some(tab) = self.tabs.get_mut(&runtime_id) {
+                    if let Some(tab) = self.tabs.get_mut(&runtime_id) {
+                        if let Some(fdp) = tab.fdp.as_mut() {
+                            if fdp.server_notices.len() >= 16 {
+                                fdp.server_notices.remove(0);
+                            }
+                            fdp.server_notices.push(message.clone());
+                        }
+                        if fatal {
                             tab.error = Some(message.clone());
                         }
+                    }
+                    if fatal {
                         self.push_toast(ToastLevel::Error, message);
                     } else {
                         self.push_toast(ToastLevel::Warn, message);
