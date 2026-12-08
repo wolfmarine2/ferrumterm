@@ -2,6 +2,20 @@
 
 All notable changes to **FerrumTerm** are documented in this file.
 
+## [0.1.5] - 2026-12-08
+
+### Added
+- **Native FerrumDesk (FDP v1) Linux Remote Desktop Protocol**:
+  - Added full pure-Rust `ProtocolKind::FerrumDesk` client (`proto-fdp`) supporting both **SSH `--stdio` tunnel** (with SFTP/exec auto-upload of local `ferrumd`, jump hosts, and proxy tunneling) and **Direct TCP (`--listen`, default port 14900)** with **BLAKE3 challenge-response** authentication.
+  - Hybrid tile decoding (SolidFill, QOI, LZ4, Zstd, JPEG) with `FrameAck` backpressure pacing, live quality/FPS/keyframe/multi-monitor controls, clipboard sync, and CJK IME text injection.
+  - Added a live **「诊断」** drawer displaying remote backend/DE/display-server metadata, streamed `ferrumd` stderr logs (SSH mode), persisted server `ErrorNotice` diagnostics (TCP & SSH), automatic all-black-frame helper banner, multi-line copyable error banner, and first-time Wayland GNOME/KDE authorization hints.
+
+### Fixed
+- **RDP Fullscreen & Detached Windows (`mstscax`)**:
+  - Eliminated a `RefCell` re-entrancy borrow bug in `proto-rdp::native_win` that prevented native GPU embedded RDP tabs from entering fullscreen or detaching cleanly.
+- **Physical Linux Desktop Resolution Preservation (FDP)**:
+  - Stopped requesting `1920×1080` handshake resize for non-virtual FerrumDesk sessions (`initial_width=0, initial_height=0`) and enabled `auto_fit` by default only for `VIRTUAL_DISPLAY` sessions so physical Linux monitors keep their native resolution.
+
 ## [0.1.4] - 2026-12-07
 
 ### Fixed
