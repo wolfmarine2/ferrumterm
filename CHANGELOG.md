@@ -2,6 +2,15 @@
 
 All notable changes to **FerrumTerm** are documented in this file.
 
+## [0.1.7] - 2026-12-08
+
+### Added & Improved
+- **High-Refresh FerrumDesk (FDP v1) Support up to 165 FPS**:
+  - Raised the FDP frame rate limit (`FDP_MAX_FPS`) across `proto-fdp`, session settings, and SSH `--stdio` launch flags from `120` to `165` FPS (supporting 144 / 160 / 165 Hz monitors).
+  - Upgraded the live FDP toolbar FPS button to cycle `30 → 60 → 120 → 160 FPS` via `QualityHint` without reconnecting.
+  - Added dirty-rect bounding-box tracking (`GraphicalFramebuffer`) and `ColorImage::from_rgba_premultiplied` + `TextureHandle::set_partial` partial GPU texture uploads, eliminating full-screen per-frame texture re-uploads at 160 FPS.
+  - Adapted FDP pointer move cadence to `target_fps` (~`6.25ms` / 160 Hz at 160 FPS) while deduplicating stationary pointer coordinates to reduce remote D-Bus traffic.
+
 ## [0.1.6] - 2026-12-08
 
 ### Fixed
