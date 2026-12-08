@@ -7,6 +7,7 @@ members = [
     "crates/proto-pty",
     "crates/proto-ssh",
     "crates/proto-rdp",
+    "crates/proto-fdp",
     "crates/proto-legacy",
     "crates/net-tools",
     "crates/ferrumterm-app",
@@ -42,8 +43,10 @@ terminal-pipeline = { path = "crates/terminal-pipeline" }
 proto-pty = { path = "crates/proto-pty" }
 proto-ssh = { path = "crates/proto-ssh" }
 proto-rdp = { path = "crates/proto-rdp" }
+proto-fdp = { path = "crates/proto-fdp" }
 proto-legacy = { path = "crates/proto-legacy" }
 net-tools = { path = "crates/net-tools" }
+fdp-protocol = { git = "https://github.com/wolfmarine2/FerrumDesk.git", branch = "main" }
 
 [profile.release]
 strip = true

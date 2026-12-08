@@ -1400,6 +1400,222 @@ async fn http_proxy_connect(
     Ok(())
 }
 
+// ============================================================================
+// Pure-Binary SSH Exec Stdio Tunnel (for FerrumDesk `ferrumd --stdio`, etc.)
+// ============================================================================
+
+/// Pure 8-bit binary `AsyncRead + AsyncWrite` stream over an SSH `exec` channel (no PTY!).
+/// Separates SSH `Data` (stdout) cleanly from `ExtendedData` (stderr) so binary protocols
+/// such as FerrumDesk (`FDP1`) are never corrupted by remote log lines, while preserving
+/// recent stderr diagnostics in `stderr_tail` for clear error reporting.
+pub struct SshExecStdioStream {
+    reader: tokio::io::DuplexStream,
+    writer: tokio::io::DuplexStream,
+}
+
+impl tokio::io::AsyncRead for SshExecStdioStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for SshExecStdioStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.writer).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.writer).poll_shutdown(cx)
+    }
+}
+
+async fn run_ssh_exec_capture(handle: &Handle<SshClientHandler>, cmd: &str) -> Result<String> {
+    let mut ch = handle.channel_open_session().await?;
+    ch.exec(true, cmd).await?;
+    let mut out = Vec::new();
+    while let Some(msg) = ch.wait().await {
+        match msg {
+            ChannelMsg::Data { data } => out.extend_from_slice(&data),
+            ChannelMsg::Eof | ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+async fn ensure_remote_binary_uploaded(
+    handle: &Handle<SshClientHandler>,
+    local_path: &str,
+    remote_path: &str,
+) -> Result<()> {
+    let bytes = tokio::fs::read(local_path)
+        .await
+        .with_context(|| format!("无法读取本地 ferrumd 文件: {local_path}"))?;
+    let expected_len = bytes.len() as u64;
+    let escaped = remote_path.replace('\'', "'\"'\"'");
+
+    // Skip upload if remote executable already exists with exact byte length
+    let check_cmd = format!(
+        "if [ -x '{escaped}' ]; then (stat -c%s '{escaped}' 2>/dev/null || wc -c < '{escaped}' 2>/dev/null); fi"
+    );
+    if let Ok(out) = run_ssh_exec_capture(handle, &check_cmd).await {
+        if out.trim().parse::<u64>().ok() == Some(expected_len) {
+            return Ok(());
+        }
+    }
+
+    let tmp_remote = format!("{remote_path}.tmp.{}", std::process::id());
+    let tmp_escaped = tmp_remote.replace('\'', "'\"'\"'");
+
+    // Prefer SFTP binary upload; fall back to raw SSH exec `cat > tmp` if SFTP subsystem disabled
+    let mut uploaded = false;
+    if let Ok(sftp_ch) = handle.channel_open_session().await {
+        if sftp_ch.request_subsystem(true, "sftp").await.is_ok() {
+            if let Ok(sftp) = SftpSession::new(sftp_ch.into_stream()).await {
+                if let Ok(mut f) = sftp.create(&tmp_remote).await {
+                    if f.write_all(&bytes).await.is_ok() && f.flush().await.is_ok() {
+                        uploaded = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if !uploaded {
+        let mut ch = handle
+            .channel_open_session()
+            .await
+            .context("打开 SSH 上传通道失败")?;
+        ch.exec(true, format!("cat > '{tmp_escaped}'")).await?;
+        for chunk in bytes.chunks(32 * 1024) {
+            ch.data(chunk).await?;
+        }
+        ch.eof().await?;
+        while let Some(msg) = ch.wait().await {
+            if matches!(msg, ChannelMsg::Eof | ChannelMsg::Close) {
+                break;
+            }
+        }
+    }
+
+    let finalize = format!("chmod 0700 '{tmp_escaped}' && mv -f '{tmp_escaped}' '{escaped}'");
+    let _ = run_ssh_exec_capture(handle, &finalize).await?;
+    Ok(())
+}
+
+/// Connects via authenticated SSH (inheriting Password/Key/JumpHost/SOCKS/HTTP Proxy),
+/// optionally uploads a local binary (e.g. `ferrumd` -> `/tmp/ferrumd`), and launches
+/// a raw binary `exec` channel returning `(SshExecStdioStream, stderr_tail)`.
+pub async fn open_ssh_exec_stdio(
+    target: SshConnectTarget,
+    jump_chain: Vec<SshConnectTarget>,
+    exec_cmd: String,
+    upload_local_bin: Option<(String, String)>,
+) -> Result<(SshExecStdioStream, Arc<Mutex<String>>)> {
+    let (handle, _registry) = establish_authenticated_handle(&target, &jump_chain, 0).await?;
+    let handle = Arc::new(handle);
+
+    if let Some((local_bin, remote_bin)) = upload_local_bin {
+        ensure_remote_binary_uploaded(&handle, &local_bin, &remote_bin).await?;
+    }
+
+    let mut channel = handle
+        .channel_open_session()
+        .await
+        .context("打开 SSH exec 通道失败")?;
+    channel
+        .exec(true, exec_cmd)
+        .await
+        .context("启动远端 SSH exec 命令失败")?;
+
+    let (app_read, mut pump_stdout_write) = tokio::io::duplex(2 * 1024 * 1024);
+    let (mut pump_stdin_read, app_write) = tokio::io::duplex(512 * 1024);
+    let stderr_tail = Arc::new(Mutex::new(String::new()));
+    let stderr_bg = stderr_tail.clone();
+    let handle_keepalive = handle.clone();
+
+    tokio::spawn(async move {
+        let _keep = handle_keepalive;
+        let mut in_buf = vec![0u8; 32 * 1024];
+        let mut stdin_open = true;
+        loop {
+            tokio::select! {
+                res = pump_stdin_read.read(&mut in_buf), if stdin_open => {
+                    match res {
+                        Ok(0) => {
+                            stdin_open = false;
+                            let _ = channel.eof().await;
+                        }
+                        Ok(n) => {
+                            if channel.data(&in_buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = channel.close().await;
+                            break;
+                        }
+                    }
+                }
+                msg = channel.wait() => {
+                    match msg {
+                        Some(ChannelMsg::Data { data }) => {
+                            if pump_stdout_write.write_all(&data).await.is_err() {
+                                let _ = channel.close().await;
+                                break;
+                            }
+                        }
+                        Some(ChannelMsg::ExtendedData { data, .. }) => {
+                            let text = String::from_utf8_lossy(&data);
+                            let mut tail = stderr_bg.lock().await;
+                            tail.push_str(&text);
+                            if tail.len() > 4096 {
+                                let cut = tail.len() - 4096;
+                                let safe_cut = tail.ceil_char_boundary(cut);
+                                tail.drain(..safe_cut);
+                            }
+                        }
+                        Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                            let _ = pump_stdout_write.shutdown().await;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let _ = _keep
+            .disconnect(Disconnect::ByApplication, "FDP closed", "en")
+            .await;
+    });
+
+    Ok((
+        SshExecStdioStream {
+            reader: app_read,
+            writer: app_write,
+        },
+        stderr_tail,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

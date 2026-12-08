@@ -152,6 +152,7 @@ pub fn protocol_badge(proto: ProtocolKind) -> (&'static str, Color32) {
     match proto {
         ProtocolKind::Ssh => ("SSH", GREEN),
         ProtocolKind::Rdp => ("RDP", BLUE),
+        ProtocolKind::FerrumDesk => ("FDP", Color32::from_rgb(20, 184, 166)),
         ProtocolKind::Vnc => ("VNC", PURPLE),
         ProtocolKind::Telnet => ("TEL", AMBER),
         ProtocolKind::Serial => ("COM", ORANGE),

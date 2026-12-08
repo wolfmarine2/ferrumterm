@@ -31,6 +31,9 @@
   - **原生 GPU 嵌入 (`mstscax.dll`)** *(默认)*：零卡顿硬件渲染、单一原生鼠标光标、自动匹配本机显示器 DPI 字体缩放（`DesktopScaleFactor`）、窗口缩放自动适配分辨率、聚焦时远程快捷键直通（`Win+D`/`Win+E`/`Win+R`/`Alt+Tab`）、独立弹出窗口（Detach tab）及零 OpenGL 纯 Win32 无黑屏全屏宿主窗口。
   - **纯 Rust IronRDP** *(备选)*：内置 RDP 6.1 压缩与 60FPS 脏矩形合并。
   - **外部 `mstsc.exe` 启动**。
+- **FerrumDesk (FDP v1，Linux 远控桌面)**：
+  - 100% 纯 Rust 原生接入 [FerrumDesk](https://github.com/wolfmarine2/FerrumDesk) (`ferrumd`)，支持 **SSH `--stdio` 隧道模式**（免开额外端口、完整复用 SSH 密码/私钥/跳板机/SOCKS5/4/HTTP 代理，支持自动发现远端 `ferrumd` 或一键上传本地 `ferrumd` 到 `/tmp/ferrumd`）与 **TCP 直连模式（默认 `:14900`）**（支持 BLAKE3 挑战-响应 Token 认证及代理拨号）。
+  - 支持内容自适应混合瓦片解码（`SolidFill`/`QOI`/`LZ4`/`Zstd`/`JPEG`/`Raw`）、`FrameAck` 帧率流控、动态窗口自适应分辨率、多显示器切换、实时画质/帧率切换、原生硬件光标叠加、X11 KeySym + Linux evdev 双码键盘、中文 IME UTF-8 直输、双向剪贴板同步及实时 `FPS`/`kbps` 状态栏。
 - **本地终端 & WSL2 (`portable-pty` ConPTY)**：自动发现 PowerShell 7、Windows PowerShell、CMD、Git Bash 及已安装的 WSL2 Linux 发行版。
 - **VNC (RFB 3.8)**、**Telnet (RFC 854 + NAWS)**、**串口 COM (`serialport`)**。
 
@@ -53,6 +56,7 @@ ferrumterm/
 │   ├── proto-pty/           # Windows ConPTY 与本地 Shell / WSL2 自动发现
 │   ├── proto-ssh/           # 纯 Rust SSHv2、跳板机、SOCKS5/4/HTTP 代理、SFTP/SCP、隧道
 │   ├── proto-rdp/           # 原生 GPU mstscax 宿主、纯 Win32 全屏与 IronRDP 引擎
+│   ├── proto-fdp/           # 纯 Rust FerrumDesk (FDP v1) 客户端（SSH --stdio 隧道 & TCP 直连）
 │   ├── proto-legacy/        # 纯 Rust VNC (RFB 3.8)、Telnet 与串口 COM
 │   └── net-tools/           # SSH 密钥生成、HTTP 服务、端口扫描、WoL、X11 管理
 ├── assets/                  # 应用图标资源

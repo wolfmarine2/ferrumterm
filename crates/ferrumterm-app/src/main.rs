@@ -356,6 +356,147 @@ impl FerrumTermApp {
                         }
                     }
                 }
+                AppEvent::FdpConnected { runtime_id, hello } => {
+                    let mut toast_msg = None;
+                    if let Some(tab) = self.tabs.get_mut(&runtime_id) {
+                        let primary = hello
+                            .displays
+                            .iter()
+                            .find(|d| d.is_primary)
+                            .or_else(|| hello.displays.first())
+                            .cloned();
+                        if let Some(ref d) = primary {
+                            if let Some(rdp) = tab.rdp.as_mut() {
+                                rdp.desktop_w = u32::from(d.width);
+                                rdp.desktop_h = u32::from(d.height);
+                            }
+                            if let Some(gfx) = tab.gfx.as_mut() {
+                                if d.width > 0 && d.height > 0 && (gfx.width != d.width || gfx.height != d.height) {
+                                    *gfx = session_mgr::GraphicalFramebuffer::new(d.width, d.height);
+                                }
+                            }
+                        }
+                        if let Some(fdp) = tab.fdp.as_mut() {
+                            fdp.backend_name = hello.backend_name.clone();
+                            fdp.desktop_env = hello.desktop_env.clone();
+                            fdp.hostname = hello.hostname.clone();
+                            fdp.os_pretty_name = hello.os_pretty_name.clone();
+                            fdp.displays = hello.displays.clone();
+                            fdp.active_display_id = primary.map(|d| d.id).unwrap_or(0);
+                        }
+                        toast_msg = Some(format!(
+                            "FerrumDesk 已连接: {} ({} · {})",
+                            if hello.hostname.is_empty() {
+                                tab.title.as_str()
+                            } else {
+                                hello.hostname.as_str()
+                            },
+                            hello.backend_name,
+                            if hello.desktop_env.is_empty() {
+                                hello.display_server.as_str()
+                            } else {
+                                hello.desktop_env.as_str()
+                            }
+                        ));
+                    }
+                    if let Some(msg) = toast_msg {
+                        self.push_toast(ToastLevel::Success, msg);
+                    }
+                }
+                AppEvent::FdpTileBatch {
+                    runtime_id,
+                    display_id,
+                    desktop_w,
+                    desktop_h,
+                    tiles,
+                } => {
+                    if let Some(tab) = self.tabs.get_mut(&runtime_id) {
+                        if let Some(gfx) = tab.gfx.as_mut() {
+                            gfx.apply_fdp_tiles(desktop_w, desktop_h, &tiles);
+                        }
+                        if desktop_w > 0 && desktop_h > 0 {
+                            if let Some(rdp) = tab.rdp.as_mut() {
+                                rdp.desktop_w = u32::from(desktop_w);
+                                rdp.desktop_h = u32::from(desktop_h);
+                            }
+                        }
+                        if let Some(fdp) = tab.fdp.as_mut() {
+                            if fdp.active_display_id == 0 && display_id != 0 {
+                                fdp.active_display_id = display_id;
+                            }
+                        }
+                    }
+                }
+                AppEvent::FdpCursor { runtime_id, cursor } => {
+                    if let Some(tab) = self.tabs.get_mut(&runtime_id) {
+                        if let Some(fdp) = tab.fdp.as_mut() {
+                            fdp.cursor_visible = cursor.visible;
+                            fdp.cursor_pos = (cursor.x, cursor.y);
+                            if !cursor.rgba.is_empty() && cursor.width > 0 && cursor.height > 0 {
+                                fdp.cursor_size = (cursor.width, cursor.height);
+                                fdp.cursor_hotspot = (cursor.hotspot_x, cursor.hotspot_y);
+                                fdp.cursor_rgba = cursor.rgba;
+                                fdp.cursor_dirty = true;
+                            }
+                        }
+                    }
+                }
+                AppEvent::FdpTopology {
+                    runtime_id,
+                    displays,
+                    active_display_id,
+                } => {
+                    if let Some(tab) = self.tabs.get_mut(&runtime_id) {
+                        if let Some(fdp) = tab.fdp.as_mut() {
+                            fdp.displays = displays;
+                            if let Some(aid) = active_display_id {
+                                fdp.active_display_id = aid;
+                            }
+                        }
+                    }
+                }
+                AppEvent::FdpClipboard { runtime_id, text } => {
+                    if let Some(tab) = self.tabs.get_mut(&runtime_id) {
+                        let should_apply = tab
+                            .fdp
+                            .as_ref()
+                            .map(|f| f.last_remote_clipboard != text)
+                            .unwrap_or(true);
+                        if should_apply {
+                            if let Some(fdp) = tab.fdp.as_mut() {
+                                fdp.last_remote_clipboard = text.clone();
+                            }
+                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                let _ = cb.set_text(text);
+                            }
+                        }
+                    }
+                }
+                AppEvent::FdpStats { runtime_id, stats } => {
+                    if let Some(tab) = self.tabs.get_mut(&runtime_id) {
+                        if let Some(fdp) = tab.fdp.as_mut() {
+                            fdp.stats_fps_x10 = stats.fps_x10;
+                            fdp.stats_kbps = stats.kbps;
+                            if !stats.backend_name.is_empty() {
+                                fdp.backend_name = stats.backend_name;
+                            }
+                        }
+                    }
+                }
+                AppEvent::FdpNotice {
+                    runtime_id,
+                    fatal,
+                    message,
+                } => {
+                    if fatal {
+                        if let Some(tab) = self.tabs.get_mut(&runtime_id) {
+                            tab.error = Some(message.clone());
+                        }
+                        self.push_toast(ToastLevel::Error, message);
+                    } else {
+                        self.push_toast(ToastLevel::Warn, message);
+                    }
+                }
                 AppEvent::RdpDetachedChanged {
                     runtime_id,
                     detached,
@@ -433,6 +574,7 @@ impl FerrumTermApp {
                                 backend: SessionBackend::Connecting,
                                 terminal: None,
                                 rdp: None,
+                                fdp: None,
                                 gfx: None,
                                 editor: Some(EditorTabState {
                                     ssh_runtime_id,
@@ -1302,19 +1444,21 @@ impl FerrumTermApp {
                                 }
                                 ui.end_row();
 
+                                if welcome_card(ui, "[FDP] 新建 FerrumDesk 桌面", "Linux 高帧率桌面 · SSH 免开端口 · 中文直输")
+                                    .clicked()
+                                {
+                                    let mut f = SessionFormState::new_blank(
+                                        self.sessions_ui.selected_folder_id.clone(),
+                                    );
+                                    f.protocol = ProtocolKind::FerrumDesk;
+                                    f.fdp_transport = "ssh_stdio".to_string();
+                                    f.port = "22".to_string();
+                                    self.modal = Some(ActiveModal::SessionForm(f));
+                                }
                                 if welcome_card(ui, "[>_] 打开本地终端", "PowerShell / CMD / Git Bash / WSL2")
                                     .clicked()
                                 {
                                     self.open_default_local_terminal();
-                                }
-                                if welcome_card(ui, "[+] 新建主机群组", "在左侧主机栏点右键也可随时新建")
-                                    .clicked()
-                                {
-                                    self.modal = Some(ActiveModal::FolderForm(FolderFormState {
-                                        editing_id: None,
-                                        parent_id: None,
-                                        name: String::new(),
-                                    }));
                                 }
                                 ui.end_row();
                             });
@@ -1410,16 +1554,22 @@ impl eframe::App for FerrumTermApp {
                     let qc_lbl = match self.quick_connect_proto {
                         ProtocolKind::Ssh => "SSH",
                         ProtocolKind::Rdp => "RDP",
+                        ProtocolKind::FerrumDesk => "FDP",
                         ProtocolKind::Vnc => "VNC",
                         ProtocolKind::Telnet => "Telnet",
                         _ => "SSH",
                     };
                     egui::ComboBox::from_id_salt("qc_proto")
                         .selected_text(qc_lbl)
-                        .width(58.0)
+                        .width(62.0)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.quick_connect_proto, ProtocolKind::Ssh, "SSH");
                             ui.selectable_value(&mut self.quick_connect_proto, ProtocolKind::Rdp, "RDP");
+                            ui.selectable_value(
+                                &mut self.quick_connect_proto,
+                                ProtocolKind::FerrumDesk,
+                                "FerrumDesk (FDP)",
+                            );
                             ui.selectable_value(&mut self.quick_connect_proto, ProtocolKind::Vnc, "VNC");
                             ui.selectable_value(
                                 &mut self.quick_connect_proto,

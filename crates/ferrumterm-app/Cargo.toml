@@ -37,6 +37,7 @@ terminal-pipeline.workspace = true
 proto-pty.workspace = true
 proto-ssh.workspace = true
 proto-rdp.workspace = true
+proto-fdp.workspace = true
 proto-legacy.workspace = true
 net-tools.workspace = true
 

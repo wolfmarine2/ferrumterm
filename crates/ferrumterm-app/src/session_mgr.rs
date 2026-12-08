@@ -9,6 +9,10 @@ use net_tools::{
     BuiltinHttpServer, DaemonStatus, GeneratedKeyPair, PortScanResult, X11ServerStatus,
     X11SidecarManager,
 };
+use proto_fdp::{
+    CursorUpdate, DisplayInfo, FdpClientEvent, FdpConnectConfig, FdpInputCmd, FdpSessionHandle,
+    FdpTileRect, FdpTransport, ServerHello, ServerStats,
+};
 use proto_legacy::{GfxRectUpdate, SerialSessionHandle, TelnetSessionHandle, VncInputCmd, VncSessionHandle};
 use proto_pty::{discover_local_shells, PtySessionHandle};
 use proto_rdp::{RdpInputCmd, RdpSessionHandle};
@@ -31,6 +35,7 @@ pub enum SessionBackend {
     Serial(Arc<SerialSessionHandle>),
     RdpNative,
     RdpIron(Arc<RdpSessionHandle>),
+    FerrumDesk(Arc<FdpSessionHandle>),
     Vnc(Arc<VncSessionHandle>),
 }
 
@@ -89,6 +94,38 @@ impl GraphicalFramebuffer {
             {
                 self.rgba[dst_off..dst_off + copy_bytes]
                     .copy_from_slice(&update.rgba[src_off..src_off + copy_bytes]);
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn apply_fdp_tiles(&mut self, desktop_w: u16, desktop_h: u16, tiles: &[FdpTileRect]) {
+        if desktop_w > 0 && desktop_h > 0 && (desktop_w != self.width || desktop_h != self.height) {
+            *self = Self::new(desktop_w, desktop_h);
+        }
+        let fb_w = self.width as usize;
+        let fb_h = self.height as usize;
+        let dst_stride = fb_w * 4;
+        for tile in tiles {
+            let rw = tile.width as usize;
+            let rh = tile.height as usize;
+            let rx = tile.x as usize;
+            let ry = tile.y as usize;
+            if rw == 0 || rh == 0 || rx >= fb_w || ry >= fb_h {
+                continue;
+            }
+            let copy_w = rw.min(fb_w - rx);
+            let copy_h = rh.min(fb_h - ry);
+            let src_stride = rw * 4;
+            let copy_bytes = copy_w * 4;
+            for row in 0..copy_h {
+                let src_off = row * src_stride;
+                let dst_off = (ry + row) * dst_stride + rx * 4;
+                if src_off + copy_bytes <= tile.rgba.len() && dst_off + copy_bytes <= self.rgba.len()
+                {
+                    self.rgba[dst_off..dst_off + copy_bytes]
+                        .copy_from_slice(&tile.rgba[src_off..src_off + copy_bytes]);
+                }
             }
         }
         self.dirty = true;
@@ -154,6 +191,32 @@ pub struct RdpUiState {
     pub last_mouse_sent: std::time::Instant,
 }
 
+#[allow(dead_code)]
+pub struct FdpUiState {
+    pub transport: String,
+    pub backend_name: String,
+    pub desktop_env: String,
+    pub hostname: String,
+    pub os_pretty_name: String,
+    pub displays: Vec<DisplayInfo>,
+    pub active_display_id: u32,
+    pub target_fps: u16,
+    pub quality: u8,
+    pub lossless_text: bool,
+    pub stats_fps_x10: u16,
+    pub stats_kbps: u32,
+    pub cursor_visible: bool,
+    pub cursor_pos: (i16, i16),
+    pub cursor_hotspot: (u16, u16),
+    pub cursor_size: (u16, u16),
+    pub cursor_rgba: Vec<u8>,
+    pub cursor_dirty: bool,
+    pub cursor_tex: Option<egui::TextureHandle>,
+    pub last_pane_phys: (u16, u16),
+    pub pending_resize_at: Option<std::time::Instant>,
+    pub last_remote_clipboard: String,
+}
+
 pub struct EditorTabState {
     pub ssh_runtime_id: Uuid,
     pub remote_path: String,
@@ -178,6 +241,7 @@ pub struct RuntimeTab {
     pub backend: SessionBackend,
     pub terminal: Option<TerminalState>,
     pub rdp: Option<RdpUiState>,
+    pub fdp: Option<FdpUiState>,
     pub gfx: Option<GraphicalFramebuffer>,
     pub editor: Option<EditorTabState>,
 }
@@ -208,6 +272,39 @@ pub enum AppEvent {
     GfxFrame {
         runtime_id: Uuid,
         rect: GfxRectUpdate,
+    },
+    FdpConnected {
+        runtime_id: Uuid,
+        hello: ServerHello,
+    },
+    FdpTileBatch {
+        runtime_id: Uuid,
+        display_id: u32,
+        desktop_w: u16,
+        desktop_h: u16,
+        tiles: Vec<FdpTileRect>,
+    },
+    FdpCursor {
+        runtime_id: Uuid,
+        cursor: CursorUpdate,
+    },
+    FdpTopology {
+        runtime_id: Uuid,
+        displays: Vec<DisplayInfo>,
+        active_display_id: Option<u32>,
+    },
+    FdpClipboard {
+        runtime_id: Uuid,
+        text: String,
+    },
+    FdpStats {
+        runtime_id: Uuid,
+        stats: ServerStats,
+    },
+    FdpNotice {
+        runtime_id: Uuid,
+        fatal: bool,
+        message: String,
     },
     RdpDetachedChanged {
         runtime_id: Uuid,
@@ -399,6 +496,7 @@ impl SessionManager {
             backend: SessionBackend::Pty(Arc::new(Mutex::new(handle))),
             terminal: Some(term),
             rdp: None,
+            fdp: None,
             gfx: None,
             editor: None,
         })
@@ -498,6 +596,7 @@ impl SessionManager {
                     backend: SessionBackend::Pty(Arc::new(Mutex::new(handle))),
                     terminal: Some(term),
                     rdp: None,
+                    fdp: None,
                     gfx: None,
                     editor: None,
                 }))
@@ -614,6 +713,7 @@ impl SessionManager {
                     backend: SessionBackend::Connecting,
                     terminal: Some(term),
                     rdp: None,
+                    fdp: None,
                     gfx: None,
                     editor: None,
                 }))
@@ -701,6 +801,7 @@ impl SessionManager {
                     backend: SessionBackend::Connecting,
                     terminal: Some(term),
                     rdp: None,
+                    fdp: None,
                     gfx: None,
                     editor: None,
                 }))
@@ -768,6 +869,7 @@ impl SessionManager {
                     backend: SessionBackend::Serial(Arc::new(handle)),
                     terminal: Some(term),
                     rdp: None,
+                    fdp: None,
                     gfx: None,
                     editor: None,
                 }))
@@ -923,6 +1025,7 @@ impl SessionManager {
                                 connected_at: std::time::Instant::now(),
                                 last_mouse_sent: std::time::Instant::now(),
                             }),
+                            fdp: None,
                             gfx: None,
                             editor: None,
                         }));
@@ -1033,7 +1136,226 @@ impl SessionManager {
                         connected_at: std::time::Instant::now(),
                         last_mouse_sent: std::time::Instant::now(),
                     }),
+                    fdp: None,
                     gfx: Some(GraphicalFramebuffer::new(width, height)),
+                    editor: None,
+                }))
+            }
+
+            ProtocolKind::FerrumDesk => {
+                let id = Uuid::new_v4();
+                let is_tcp = cfg.options.fdp_transport.eq_ignore_ascii_case("tcp");
+                let transport_label = if is_tcp { "tcp" } else { "ssh_stdio" }.to_string();
+                let effective_port = if cfg.port == 0 {
+                    if is_tcp { 14900 } else { 22 }
+                } else {
+                    cfg.port
+                };
+                let init_w = cfg.options.rdp_width.clamp(800, 3840);
+                let init_h = cfg.options.rdp_height.clamp(600, 2160);
+                let fps = cfg.options.fdp_fps.clamp(5, 120);
+                let quality = cfg.options.fdp_quality.clamp(10, 100);
+                let proxy_password = self.resolve_proxy_password(cfg);
+
+                let transport = if is_tcp {
+                    let auth_token = cred.and_then(|c| c.secret.clone()).filter(|s| !s.is_empty());
+                    FdpTransport::Tcp {
+                        host: cfg.host.clone(),
+                        port: effective_port,
+                        auth_token,
+                        proxy_type: cfg.options.proxy_type,
+                        proxy_host: cfg.options.proxy_host.clone(),
+                        proxy_port: cfg.options.proxy_port,
+                        proxy_username: cfg.options.proxy_username.clone(),
+                        proxy_password,
+                    }
+                } else {
+                    let mut ssh_cfg = cfg.clone();
+                    ssh_cfg.port = effective_port;
+                    let target = SshConnectTarget {
+                        config: ssh_cfg,
+                        credential: cred,
+                        proxy_password,
+                    };
+                    let jump_chain = self.resolve_jump_chain(cfg);
+                    FdpTransport::SshStdio {
+                        target,
+                        jump_chain,
+                        backend: cfg.options.fdp_backend.clone(),
+                        geometry: (init_w, init_h),
+                        remote_bin: cfg.options.fdp_remote_bin.clone(),
+                        local_bin_upload: cfg.options.fdp_local_bin.clone(),
+                        fps,
+                        quality,
+                        prefer_zstd: cfg.options.fdp_prefer_zstd,
+                    }
+                };
+
+                let fdp_cfg = FdpConnectConfig {
+                    client_name: format!("FerrumTerm/{}", env!("CARGO_PKG_VERSION")),
+                    transport,
+                    preferred_fps: fps,
+                    preferred_quality: quality,
+                    initial_width: init_w,
+                    initial_height: init_h,
+                };
+
+                let ev_tx = self.event_tx.clone();
+                let ctx = self.ctx.clone();
+                self.rt.spawn(async move {
+                    let (fdp_tx, mut fdp_rx) = tokio_mpsc::channel::<FdpClientEvent>(64);
+                    let ev_f = ev_tx.clone();
+                    let ctx_f = ctx.clone();
+                    tokio::spawn(async move {
+                        while let Some(ev) = fdp_rx.recv().await {
+                            let app_ev = match ev {
+                                FdpClientEvent::Connected(hello) => {
+                                    AppEvent::FdpConnected { runtime_id: id, hello }
+                                }
+                                FdpClientEvent::TileBatch {
+                                    display_id,
+                                    desktop_w,
+                                    desktop_h,
+                                    tiles,
+                                } => AppEvent::FdpTileBatch {
+                                    runtime_id: id,
+                                    display_id,
+                                    desktop_w,
+                                    desktop_h,
+                                    tiles,
+                                },
+                                FdpClientEvent::Cursor(cursor) => {
+                                    AppEvent::FdpCursor { runtime_id: id, cursor }
+                                }
+                                FdpClientEvent::Topology(topo) => AppEvent::FdpTopology {
+                                    runtime_id: id,
+                                    displays: topo.displays,
+                                    active_display_id: topo.active_display_id,
+                                },
+                                FdpClientEvent::ClipboardText(text) => {
+                                    AppEvent::FdpClipboard { runtime_id: id, text }
+                                }
+                                FdpClientEvent::Stats(stats) => {
+                                    AppEvent::FdpStats { runtime_id: id, stats }
+                                }
+                                FdpClientEvent::Notice { fatal, message } => AppEvent::FdpNotice {
+                                    runtime_id: id,
+                                    fatal,
+                                    message,
+                                },
+                            };
+                            let _ = ev_f.send(app_ev);
+                            ctx_f.request_repaint();
+                        }
+                    });
+
+                    let close_tx = ev_tx.clone();
+                    let close_ctx = ctx.clone();
+                    match FdpSessionHandle::connect(
+                        fdp_cfg,
+                        fdp_tx,
+                        Box::new(move |err| {
+                            let _ = close_tx.send(AppEvent::SessionClosed {
+                                runtime_id: id,
+                                error: err,
+                            });
+                            close_ctx.request_repaint();
+                        }),
+                    )
+                    .await
+                    {
+                        Ok(handle) => {
+                            let (dw, dh) = handle
+                                .server_hello
+                                .displays
+                                .iter()
+                                .find(|d| d.is_primary)
+                                .or_else(|| handle.server_hello.displays.first())
+                                .map(|d| (d.width.max(320), d.height.max(240)))
+                                .unwrap_or((init_w, init_h));
+                            let _ = ev_tx.send(AppEvent::SessionReady {
+                                runtime_id: id,
+                                backend: SessionBackend::FerrumDesk(Arc::new(handle)),
+                                sftp_available: false,
+                                scp_fallback: false,
+                                x11_active: false,
+                                initial_cwd: None,
+                                desktop_size: Some((dw, dh)),
+                            });
+                            ctx.request_repaint();
+                        }
+                        Err(e) => {
+                            let _ = ev_tx.send(AppEvent::SessionClosed {
+                                runtime_id: id,
+                                error: Some(e.to_string()),
+                            });
+                            ctx.request_repaint();
+                        }
+                    }
+                });
+
+                Ok(Some(RuntimeTab {
+                    id,
+                    session_id: if cfg.id.is_empty() { None } else { Some(cfg.id.clone()) },
+                    title: cfg.name.clone(),
+                    protocol: ProtocolKind::FerrumDesk,
+                    status: SessionStatus::Connecting,
+                    error: None,
+                    cwd: None,
+                    sftp_available: false,
+                    scp_fallback: false,
+                    x11_active: false,
+                    monitor_metrics: None,
+                    backend: SessionBackend::Connecting,
+                    terminal: None,
+                    rdp: Some(RdpUiState {
+                        engine: format!("fdp_{transport_label}"),
+                        host: cfg.host.clone(),
+                        port: effective_port,
+                        username: cfg.username.clone().unwrap_or_default(),
+                        domain: None,
+                        detached: false,
+                        bar_hidden: false,
+                        auto_fit: true,
+                        zoom_percent: 100,
+                        desktop_w: init_w as u32,
+                        desktop_h: init_h as u32,
+                        desktop_scale: 100,
+                        keyboard_hook_mode: 0,
+                        last_modifiers: egui::Modifiers::NONE,
+                        last_rect_phys: (0, 0, 0, 0),
+                        last_monitor_dpi: 96,
+                        last_move_gen: 0,
+                        pending_fit_at: None,
+                        initial_fit_done: true,
+                        connected_at: std::time::Instant::now(),
+                        last_mouse_sent: std::time::Instant::now(),
+                    }),
+                    fdp: Some(FdpUiState {
+                        transport: transport_label,
+                        backend_name: cfg.options.fdp_backend.clone(),
+                        desktop_env: String::new(),
+                        hostname: cfg.host.clone(),
+                        os_pretty_name: String::new(),
+                        displays: Vec::new(),
+                        active_display_id: 0,
+                        target_fps: fps,
+                        quality,
+                        lossless_text: true,
+                        stats_fps_x10: 0,
+                        stats_kbps: 0,
+                        cursor_visible: false,
+                        cursor_pos: (0, 0),
+                        cursor_hotspot: (0, 0),
+                        cursor_size: (0, 0),
+                        cursor_rgba: Vec::new(),
+                        cursor_dirty: false,
+                        cursor_tex: None,
+                        last_pane_phys: (0, 0),
+                        pending_resize_at: None,
+                        last_remote_clipboard: String::new(),
+                    }),
+                    gfx: Some(GraphicalFramebuffer::new(init_w, init_h)),
                     editor: None,
                 }))
             }
@@ -1137,6 +1459,7 @@ impl SessionManager {
                         connected_at: std::time::Instant::now(),
                         last_mouse_sent: std::time::Instant::now(),
                     }),
+                    fdp: None,
                     gfx: Some(GraphicalFramebuffer::new(1024, 768)),
                     editor: None,
                 }))
@@ -1225,6 +1548,12 @@ impl SessionManager {
         }
     }
 
+    pub fn send_fdp_input(&self, tab: &RuntimeTab, cmd: FdpInputCmd) {
+        if let SessionBackend::FerrumDesk(h) = &tab.backend {
+            h.try_send(cmd);
+        }
+    }
+
     pub fn close_tab(&self, tab: &RuntimeTab) {
         match &tab.backend {
             SessionBackend::Pty(h) => {
@@ -1246,6 +1575,7 @@ impl SessionManager {
                 proto_rdp::native_win::destroy_on_ui_thread(tab.id);
             }
             SessionBackend::RdpIron(h) => h.close(),
+            SessionBackend::FerrumDesk(h) => h.close(),
             SessionBackend::Vnc(h) => h.close(),
             SessionBackend::Connecting => {}
         }
@@ -1737,17 +2067,25 @@ impl SessionManager {
     }
 }
 
-/// Parses a Quick Connect string such as `root@192.168.1.10:2222`, `rdp://Admin@10.0.0.5`, etc.
+/// Parses a Quick Connect string such as `root@192.168.1.10:2222`, `rdp://Admin@10.0.0.5`,
+/// `fdp://10.0.0.9:14900`, `fdp+ssh://ubuntu@10.0.0.9`, etc.
 pub fn parse_quick_connect(input: &str, fallback_proto: ProtocolKind) -> Option<SessionConfig> {
     let raw = input.trim();
     if raw.is_empty() {
         return None;
     }
 
+    let mut explicit_fdp_transport: Option<&'static str> = None;
     let (protocol, rest) = if let Some(r) = raw.strip_prefix("ssh://") {
         (ProtocolKind::Ssh, r)
     } else if let Some(r) = raw.strip_prefix("rdp://") {
         (ProtocolKind::Rdp, r)
+    } else if let Some(r) = raw.strip_prefix("fdp+ssh://") {
+        explicit_fdp_transport = Some("ssh_stdio");
+        (ProtocolKind::FerrumDesk, r)
+    } else if let Some(r) = raw.strip_prefix("fdp://") {
+        explicit_fdp_transport = Some("tcp");
+        (ProtocolKind::FerrumDesk, r)
     } else if let Some(r) = raw.strip_prefix("vnc://") {
         (ProtocolKind::Vnc, r)
     } else if let Some(r) = raw.strip_prefix("telnet://") {
@@ -1761,9 +2099,27 @@ pub fn parse_quick_connect(input: &str, fallback_proto: ProtocolKind) -> Option<
         None => (None, rest.trim()),
     };
 
+    let fdp_transport = if protocol == ProtocolKind::FerrumDesk {
+        explicit_fdp_transport.unwrap_or_else(|| {
+            if username.is_some() {
+                "ssh_stdio"
+            } else {
+                "tcp"
+            }
+        })
+    } else {
+        "ssh_stdio"
+    };
+
+    let default_port = if protocol == ProtocolKind::FerrumDesk && fdp_transport == "ssh_stdio" {
+        22
+    } else {
+        protocol.default_port()
+    };
+
     let (host, port) = match host_port.rsplit_once(':') {
         Some((h, p)) if p.parse::<u16>().is_ok() => (h.trim().to_string(), p.parse::<u16>().unwrap()),
-        _ => (host_port.to_string(), protocol.default_port()),
+        _ => (host_port.to_string(), default_port),
     };
 
     if host.is_empty() {
@@ -1773,6 +2129,8 @@ pub fn parse_quick_connect(input: &str, fallback_proto: ProtocolKind) -> Option<
     let mut opts = SessionOptions::default();
     if protocol == ProtocolKind::Rdp {
         opts.rdp_engine = "native_embed".to_string();
+    } else if protocol == ProtocolKind::FerrumDesk {
+        opts.fdp_transport = fdp_transport.to_string();
     }
 
     Some(SessionConfig {
@@ -1781,6 +2139,7 @@ pub fn parse_quick_connect(input: &str, fallback_proto: ProtocolKind) -> Option<
         name: format!("{} ({})", host, match protocol {
             ProtocolKind::Ssh => "SSH",
             ProtocolKind::Rdp => "RDP",
+            ProtocolKind::FerrumDesk => "FerrumDesk",
             ProtocolKind::Vnc => "VNC",
             ProtocolKind::Telnet => "Telnet",
             _ => "Quick",
@@ -1806,7 +2165,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quick_connect_parses_ssh_and_rdp() {
+    fn quick_connect_parses_ssh_rdp_and_ferrumdesk() {
         let ssh = parse_quick_connect("admin@10.0.0.8:2222", ProtocolKind::Ssh).unwrap();
         assert_eq!(ssh.protocol, ProtocolKind::Ssh);
         assert_eq!(ssh.username.as_deref(), Some("admin"));
@@ -1819,5 +2178,23 @@ mod tests {
         assert_eq!(rdp.host, "192.168.1.50");
         assert_eq!(rdp.port, 3389);
         assert_eq!(rdp.options.rdp_engine, "native_embed");
+
+        let fdp_tcp = parse_quick_connect("fdp://10.0.0.9", ProtocolKind::Ssh).unwrap();
+        assert_eq!(fdp_tcp.protocol, ProtocolKind::FerrumDesk);
+        assert_eq!(fdp_tcp.host, "10.0.0.9");
+        assert_eq!(fdp_tcp.port, 14900);
+        assert_eq!(fdp_tcp.options.fdp_transport, "tcp");
+
+        let fdp_ssh = parse_quick_connect("fdp+ssh://ubuntu@10.0.0.9:2222", ProtocolKind::Ssh).unwrap();
+        assert_eq!(fdp_ssh.protocol, ProtocolKind::FerrumDesk);
+        assert_eq!(fdp_ssh.username.as_deref(), Some("ubuntu"));
+        assert_eq!(fdp_ssh.host, "10.0.0.9");
+        assert_eq!(fdp_ssh.port, 2222);
+        assert_eq!(fdp_ssh.options.fdp_transport, "ssh_stdio");
+
+        let fdp_fallback = parse_quick_connect("alice@10.0.0.10", ProtocolKind::FerrumDesk).unwrap();
+        assert_eq!(fdp_fallback.protocol, ProtocolKind::FerrumDesk);
+        assert_eq!(fdp_fallback.port, 22);
+        assert_eq!(fdp_fallback.options.fdp_transport, "ssh_stdio");
     }
 }

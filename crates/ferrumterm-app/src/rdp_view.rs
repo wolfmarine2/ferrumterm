@@ -2,10 +2,16 @@ use crate::session_mgr::{RuntimeTab, SessionManager};
 use crate::theme::{ACCENT, AMBER, BG_ROOT, BG_TOOLBAR, BORDER, GREEN, PURPLE, RED, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY};
 use core_types::{ProtocolKind, SessionStatus};
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, Key, Margin, RichText, Sense, Stroke, TextureOptions, Vec2};
+use proto_fdp::{
+    keysym_to_evdev, FdpInputCmd, Modifiers as FdpModifiers, MouseButton as FdpMouseButton,
+    QualityHint,
+};
 use proto_legacy::VncInputCmd;
 use proto_rdp::RdpInputCmd;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+const FDP_TEAL: Color32 = Color32::from_rgb(20, 184, 166);
 
 #[derive(Debug, Clone)]
 pub struct NativeRdpPlacement {
@@ -48,9 +54,13 @@ pub fn render_graphical_pane(
     let session_id = tab.session_id.clone();
     let title = tab.title.clone();
     let is_native_rdp = matches!(tab.backend, crate::session_mgr::SessionBackend::RdpNative);
+    let is_fdp = tab.protocol == ProtocolKind::FerrumDesk;
+    let mut pending_fdp_cmds: Vec<FdpInputCmd> = Vec::new();
+    let mut pending_toast: Option<(crate::session_mgr::ToastLevel, String)> = None;
 
-    // 1. native RDP/VNC Top Toolbar
+    // 1. native RDP/FDP/VNC Top Toolbar
     if let Some(rdp) = tab.rdp.as_mut() {
+        let mut fdp_opt = tab.fdp.as_mut();
         if rdp.bar_hidden {
             // Subtle 8px reveal strip at the very top
             let (strip_rect, strip_resp) =
@@ -148,6 +158,126 @@ pub fn render_graphical_pane(
                             }
                             ui.checkbox(&mut rdp.auto_fit, "自动适配")
                                 .on_hover_text("窗口大小改变时自动重算远程分辨率和 HiDPI 缩放");
+                        } else if is_fdp {
+                            if let Some(fdp) = fdp_opt.as_deref_mut() {
+                                if ui
+                                    .small_button("自适应窗口")
+                                    .on_hover_text("立即向远端 FerrumDesk 发送 ResizeRequest 适配当前窗口分辨率")
+                                    .clicked()
+                                {
+                                    let (pw, ph) = fdp.last_pane_phys;
+                                    let tw = ((pw.max(640) as u32) & !1).clamp(640, 3840) as u16;
+                                    let th = ((ph.max(480) as u32) & !1).clamp(480, 2160) as u16;
+                                    let scale = (ui.ctx().pixels_per_point() * 1000.0).round().clamp(1000.0, 3000.0) as u32;
+                                    pending_fdp_cmds.push(FdpInputCmd::Resize {
+                                        display_id: fdp.active_display_id,
+                                        width: tw,
+                                        height: th,
+                                        scale_millifactor: scale,
+                                    });
+                                }
+                                ui.checkbox(&mut rdp.auto_fit, "自动适配")
+                                    .on_hover_text("窗口尺寸改变时自动请求远端动态调整分辨率 (XRandR / 虚拟桌面)");
+
+                                // Multi-monitor switcher when remote reports 2+ displays
+                                if fdp.displays.len() > 1 {
+                                    let cur_disp_lbl = fdp
+                                        .displays
+                                        .iter()
+                                        .find(|d| d.id == fdp.active_display_id)
+                                        .map(|d| format!("{} ({}×{})", d.name, d.width, d.height))
+                                        .unwrap_or_else(|| "主显示器".to_string());
+                                    egui::ComboBox::from_id_salt(("fdp_disp_pick", tab_id))
+                                        .selected_text(cur_disp_lbl)
+                                        .width(120.0)
+                                        .show_ui(ui, |ui| {
+                                            if ui
+                                                .selectable_label(fdp.active_display_id == 0, "全部 / 主屏")
+                                                .clicked()
+                                            {
+                                                fdp.active_display_id = 0;
+                                                pending_fdp_cmds.push(FdpInputCmd::SelectDisplay(None));
+                                            }
+                                            for d in &fdp.displays {
+                                                let lbl = format!("{} ({}×{})", d.name, d.width, d.height);
+                                                if ui
+                                                    .selectable_label(fdp.active_display_id == d.id, lbl)
+                                                    .clicked()
+                                                {
+                                                    fdp.active_display_id = d.id;
+                                                    pending_fdp_cmds.push(FdpInputCmd::SelectDisplay(Some(d.id)));
+                                                }
+                                            }
+                                        });
+                                }
+
+                                // Live Quality preset + FPS toggle + Keyframe refresh
+                                let (q_lbl, next_q, next_lossless) = if fdp.quality >= 95 {
+                                    ("无损画质", 85u8, true)
+                                } else if fdp.quality >= 75 {
+                                    ("均衡画质", 65u8, true)
+                                } else {
+                                    ("省流流畅", 98u8, true)
+                                };
+                                if ui
+                                    .small_button(q_lbl)
+                                    .on_hover_text("实时切换 FerrumDesk 混合编码画质：均衡(85) → 省流(65) → 无损(98)")
+                                    .clicked()
+                                {
+                                    fdp.quality = next_q;
+                                    fdp.lossless_text = next_lossless;
+                                    pending_fdp_cmds.push(FdpInputCmd::QualityHint(QualityHint {
+                                        target_fps: fdp.target_fps,
+                                        quality: fdp.quality,
+                                        lossless_text: fdp.lossless_text,
+                                        request_keyframe: true,
+                                    }));
+                                }
+                                let next_fps = if fdp.target_fps >= 50 { 30u16 } else { 60u16 };
+                                if ui
+                                    .small_button(format!("{}FPS", fdp.target_fps))
+                                    .on_hover_text("实时切换目标帧率 (30 / 60 FPS)")
+                                    .clicked()
+                                {
+                                    fdp.target_fps = next_fps;
+                                    pending_fdp_cmds.push(FdpInputCmd::QualityHint(QualityHint {
+                                        target_fps: fdp.target_fps,
+                                        quality: fdp.quality,
+                                        lossless_text: fdp.lossless_text,
+                                        request_keyframe: false,
+                                    }));
+                                }
+                                if ui
+                                    .small_button("刷新帧")
+                                    .on_hover_text("强制请求远端发送完整关键帧")
+                                    .clicked()
+                                {
+                                    pending_fdp_cmds.push(FdpInputCmd::QualityHint(QualityHint {
+                                        target_fps: fdp.target_fps,
+                                        quality: fdp.quality,
+                                        lossless_text: fdp.lossless_text,
+                                        request_keyframe: true,
+                                    }));
+                                }
+                                if ui
+                                    .small_button("推剪贴板")
+                                    .on_hover_text("将本机 Windows 剪贴板文本立即同步到远端 Linux")
+                                    .clicked()
+                                {
+                                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                                        if let Ok(txt) = cb.get_text() {
+                                            if !txt.is_empty() {
+                                                fdp.last_remote_clipboard = txt.clone();
+                                                pending_fdp_cmds.push(FdpInputCmd::ClipboardText(txt));
+                                                pending_toast = Some((
+                                                    crate::session_mgr::ToastLevel::Info,
+                                                    "已将本机剪贴板推送到远端 FerrumDesk".to_string(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         // Fullscreen: Native GPU RDP uses dedicated zero-OpenGL Pure-Win32 fullscreen host!
@@ -246,6 +376,8 @@ pub fn render_graphical_pane(
                             let eng_badge = match rdp.engine.as_str() {
                                 "native_embed" => ("GPU mstscax", GREEN),
                                 "ironrdp" => ("IronRDP", ACCENT),
+                                "fdp_ssh_stdio" => ("FDP/SSH", FDP_TEAL),
+                                "fdp_tcp" => ("FDP/TCP", FDP_TEAL),
                                 _ => ("VNC RFB", PURPLE),
                             };
                             ui.label(
@@ -255,14 +387,40 @@ pub fn render_graphical_pane(
                                     .color(eng_badge.1),
                             );
                             ui.separator();
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}×{} · {}% DPI",
-                                    rdp.desktop_w, rdp.desktop_h, rdp.desktop_scale
-                                ))
-                                .size(11.0)
-                                .color(TEXT_SECONDARY),
-                            );
+                            if is_fdp {
+                                if let Some(fdp) = fdp_opt.as_deref() {
+                                    let mut parts = Vec::new();
+                                    if !fdp.backend_name.is_empty() {
+                                        if !fdp.desktop_env.is_empty() {
+                                            parts.push(format!("{}·{}", fdp.backend_name, fdp.desktop_env));
+                                        } else {
+                                            parts.push(fdp.backend_name.clone());
+                                        }
+                                    }
+                                    parts.push(format!("{}×{}", rdp.desktop_w, rdp.desktop_h));
+                                    if fdp.stats_fps_x10 > 0 || fdp.stats_kbps > 0 {
+                                        parts.push(format!(
+                                            "{:.1} FPS · {} kbps",
+                                            f32::from(fdp.stats_fps_x10) / 10.0,
+                                            fdp.stats_kbps
+                                        ));
+                                    }
+                                    ui.label(
+                                        RichText::new(parts.join(" | "))
+                                            .size(11.0)
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}×{} · {}% DPI",
+                                        rdp.desktop_w, rdp.desktop_h, rdp.desktop_scale
+                                    ))
+                                    .size(11.0)
+                                    .color(TEXT_SECONDARY),
+                                );
+                            }
                             if is_native_rdp {
                                 ui.separator();
                                 if ui
@@ -330,6 +488,13 @@ pub fn render_graphical_pane(
                     });
                 });
         }
+    }
+
+    for cmd in pending_fdp_cmds.drain(..) {
+        mgr.send_fdp_input(tab, cmd);
+    }
+    if let Some((lvl, msg)) = pending_toast.take() {
+        mgr.emit_toast(lvl, msg);
     }
 
     // Error banner
@@ -521,15 +686,29 @@ pub fn render_graphical_pane(
         return action;
     }
 
-    // 3. Pure-Rust IronRDP / VNC Framebuffer Texture Rendering (Zero Double Cursor!)
+    // 3. Pure-Rust IronRDP / FerrumDesk (FDP) / VNC Framebuffer Texture Rendering
     if tab.status == SessionStatus::Connecting {
         let avail = ui.available_size();
         let (rect, _) = ui.allocate_exact_size(avail, Sense::hover());
         ui.painter().rect_filled(rect, CornerRadius::ZERO, BG_ROOT);
+        let conn_msg = if is_fdp {
+            let is_ssh = tab
+                .fdp
+                .as_ref()
+                .map(|f| f.transport != "tcp")
+                .unwrap_or(true);
+            if is_ssh {
+                "正在通过 SSH 隧道启动远端 FerrumDesk (ferrumd)..."
+            } else {
+                "正在连接 FerrumDesk (FDP v1) 服务端..."
+            }
+        } else {
+            "正在连接远程桌面..."
+        };
         ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "正在连接远程桌面...",
+            conn_msg,
             egui::FontId::proportional(15.0),
             AMBER,
         );
@@ -563,9 +742,46 @@ pub fn render_graphical_pane(
         ui.allocate_exact_size(Vec2::new(avail.x.max(40.0), avail.y.max(40.0)), Sense::hover());
     ui.painter().rect_filled(outer_rect, CornerRadius::ZERO, BG_ROOT);
 
+    // Track pane physical pixels for FerrumDesk auto-resize (debounced 400ms)
+    if is_fdp {
+        let ppp = ui.ctx().pixels_per_point();
+        let pw = ((outer_rect.width() * ppp).round() as u32 & !1).clamp(640, 3840) as u16;
+        let ph = ((outer_rect.height() * ppp).round() as u32 & !1).clamp(480, 2160) as u16;
+        let auto_fit = tab.rdp.as_ref().map(|r| r.auto_fit).unwrap_or(false);
+        if let Some(fdp) = tab.fdp.as_mut() {
+            let prev = fdp.last_pane_phys;
+            fdp.last_pane_phys = (pw, ph);
+            let changed = prev.0 > 0
+                && ((i32::from(prev.0) - i32::from(pw)).abs() > 14
+                    || (i32::from(prev.1) - i32::from(ph)).abs() > 14);
+            if auto_fit && changed {
+                fdp.pending_resize_at = Some(Instant::now() + Duration::from_millis(400));
+            }
+            if let Some(when) = fdp.pending_resize_at {
+                if Instant::now() >= when {
+                    fdp.pending_resize_at = None;
+                    if auto_fit && tab.status == SessionStatus::Active {
+                        let scale = (ppp * 1000.0).round().clamp(1000.0, 3000.0) as u32;
+                        pending_fdp_cmds.push(FdpInputCmd::Resize {
+                            display_id: fdp.active_display_id,
+                            width: pw,
+                            height: ph,
+                            scale_millifactor: scale,
+                        });
+                    }
+                } else {
+                    ui.ctx()
+                        .request_repaint_after(when.saturating_duration_since(Instant::now()));
+                }
+            }
+        }
+    }
+
     let zoom = tab.rdp.as_ref().map(|r| r.zoom_percent).unwrap_or(100) as f32 / 100.0;
     let src_w = gfx.width.max(1) as f32;
     let src_h = gfx.height.max(1) as f32;
+    let fb_w_u16 = gfx.width.max(1);
+    let fb_h_u16 = gfx.height.max(1);
     let fit_scale = (outer_rect.width() / src_w).min(outer_rect.height() / src_h);
     let draw_scale = (fit_scale * zoom).max(0.2);
     let draw_size = Vec2::new(src_w * draw_scale, src_h * draw_scale);
@@ -580,11 +796,65 @@ pub fn render_graphical_pane(
         );
     }
 
+    // FerrumDesk remote hardware cursor sprite overlay
+    let mut remote_cursor_rendered = false;
+    if is_fdp {
+        if let Some(fdp) = tab.fdp.as_mut() {
+            if fdp.cursor_visible && fdp.cursor_size.0 > 0 && fdp.cursor_size.1 > 0 && !fdp.cursor_rgba.is_empty() {
+                let expected = usize::from(fdp.cursor_size.0) * usize::from(fdp.cursor_size.1) * 4;
+                if fdp.cursor_rgba.len() == expected {
+                    if fdp.cursor_dirty || fdp.cursor_tex.is_none() {
+                        let cimg = ColorImage::from_rgba_unmultiplied(
+                            [fdp.cursor_size.0 as usize, fdp.cursor_size.1 as usize],
+                            &fdp.cursor_rgba,
+                        );
+                        match fdp.cursor_tex.as_mut() {
+                            Some(t) => t.set(cimg, TextureOptions::LINEAR),
+                            None => {
+                                fdp.cursor_tex = Some(ui.ctx().load_texture(
+                                    format!("fdp_cur_{tab_id}"),
+                                    cimg,
+                                    TextureOptions::LINEAR,
+                                ));
+                            }
+                        }
+                        fdp.cursor_dirty = false;
+                    }
+                    if let Some(ref ctex) = fdp.cursor_tex {
+                        let cx = img_rect.left()
+                            + (f32::from(fdp.cursor_pos.0) - f32::from(fdp.cursor_hotspot.0))
+                                * draw_scale;
+                        let cy = img_rect.top()
+                            + (f32::from(fdp.cursor_pos.1) - f32::from(fdp.cursor_hotspot.1))
+                                * draw_scale;
+                        let crect = egui::Rect::from_min_size(
+                            egui::pos2(cx, cy),
+                            Vec2::new(
+                                f32::from(fdp.cursor_size.0) * draw_scale,
+                                f32::from(fdp.cursor_size.1) * draw_scale,
+                            ),
+                        );
+                        ui.painter().with_clip_rect(img_rect).image(
+                            ctex.id(),
+                            crect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        remote_cursor_rendered = true;
+                    }
+                }
+            }
+        }
+    }
+
     let interact_resp = ui.interact(
         img_rect,
         ui.make_persistent_id(("gfx_input", tab_id)),
         Sense::click_and_drag(),
     );
+    if remote_cursor_rendered && interact_resp.hovered() && !modal_open && !egui::Popup::is_any_open(ui.ctx()) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+    }
     let focus_id = ui.make_persistent_id(("gfx_focus", tab_id));
     if interact_resp.clicked() || interact_resp.drag_started() {
         ui.memory_mut(|m| m.request_focus(focus_id));
@@ -609,17 +879,73 @@ pub fn render_graphical_pane(
                 .map(|r| now.duration_since(r.last_mouse_sent) >= Duration::from_millis(16))
                 .unwrap_or(true);
 
-            let (l_down, m_down, r_down, wheel_y, events) = ui.input(|i| {
+            let (l_down, m_down, r_down, scroll_delta, events) = ui.input(|i| {
                 (
                     i.pointer.primary_down(),
                     i.pointer.middle_down(),
                     i.pointer.secondary_down(),
-                    i.smooth_scroll_delta.y,
+                    i.smooth_scroll_delta,
                     i.events.clone(),
                 )
             });
+            let wheel_y = scroll_delta.y;
 
-            if tab.protocol == ProtocolKind::Rdp {
+            if tab.protocol == ProtocolKind::FerrumDesk {
+                let disp_id = tab.fdp.as_ref().map(|f| f.active_display_id).unwrap_or(0);
+                let mut sent_move = false;
+                if allow_move {
+                    if let Some(r) = tab.rdp.as_mut() {
+                        r.last_mouse_sent = now;
+                    }
+                    pending_fdp_cmds.push(FdpInputCmd::PointerMove {
+                        display_id: disp_id,
+                        x: rx as i16,
+                        y: ry as i16,
+                        display_width: fb_w_u16,
+                        display_height: fb_h_u16,
+                    });
+                    sent_move = true;
+                }
+                for ev in &events {
+                    if let egui::Event::PointerButton {
+                        button, pressed, ..
+                    } = ev
+                    {
+                        let fdp_btn = match button {
+                            egui::PointerButton::Primary => FdpMouseButton::Left,
+                            egui::PointerButton::Middle => FdpMouseButton::Middle,
+                            egui::PointerButton::Secondary => FdpMouseButton::Right,
+                            egui::PointerButton::Extra1 => FdpMouseButton::Back,
+                            egui::PointerButton::Extra2 => FdpMouseButton::Forward,
+                        };
+                        if !sent_move {
+                            pending_fdp_cmds.push(FdpInputCmd::PointerMove {
+                                display_id: disp_id,
+                                x: rx as i16,
+                                y: ry as i16,
+                                display_width: fb_w_u16,
+                                display_height: fb_h_u16,
+                            });
+                            sent_move = true;
+                        }
+                        pending_fdp_cmds.push(FdpInputCmd::PointerButton {
+                            button: fdp_btn,
+                            pressed: *pressed,
+                        });
+                    }
+                }
+                if scroll_delta.x.abs() > 0.5 || scroll_delta.y.abs() > 0.5 {
+                    let dx = (-scroll_delta.x * 2.5).round().clamp(-1200.0, 1200.0) as i16;
+                    let dy = (scroll_delta.y * 2.5).round().clamp(-1200.0, 1200.0) as i16;
+                    if dx != 0 || dy != 0 {
+                        pending_fdp_cmds.push(FdpInputCmd::PointerScroll {
+                            dx,
+                            dy,
+                            smooth: true,
+                        });
+                    }
+                }
+            } else if tab.protocol == ProtocolKind::Rdp {
                 if allow_move {
                     if let Some(r) = tab.rdp.as_mut() {
                         r.last_mouse_sent = now;
@@ -693,7 +1019,17 @@ pub fn render_graphical_pane(
                 .unwrap_or(egui::Modifiers::NONE);
 
             if prev_mods != cur_mods {
-                if tab.protocol == ProtocolKind::Rdp {
+                if tab.protocol == ProtocolKind::FerrumDesk {
+                    let fdp_mods = egui_mods_to_fdp(cur_mods);
+                    for (ks, pressed) in diff_modifier_keysyms(prev_mods, cur_mods) {
+                        pending_fdp_cmds.push(FdpInputCmd::Key {
+                            keysym: ks,
+                            evdev_keycode: keysym_to_evdev(ks).unwrap_or(0),
+                            pressed,
+                            modifiers: fdp_mods,
+                        });
+                    }
+                } else if tab.protocol == ProtocolKind::Rdp {
                     for (sc, ext, pressed) in diff_modifier_scancodes(prev_mods, cur_mods) {
                         mgr.send_ironrdp_input(
                             tab,
@@ -714,35 +1050,91 @@ pub fn render_graphical_pane(
                 }
             }
 
+            let mut pushed_clipboard_this_frame = false;
             for ev in events {
-                if let egui::Event::Key {
-                    key,
-                    physical_key,
-                    pressed,
-                    ..
-                } = ev
-                {
-                    let eff_key = physical_key.unwrap_or(key);
-                    if tab.protocol == ProtocolKind::Rdp {
-                        if let Some((sc, ext)) = egui_key_to_scancode(eff_key)
-                            .or_else(|| egui_key_to_scancode(key))
-                        {
-                            mgr.send_ironrdp_input(
-                                tab,
-                                RdpInputCmd::Key {
+                match ev {
+                    egui::Event::Key {
+                        key,
+                        physical_key,
+                        pressed,
+                        ..
+                    } => {
+                        let eff_key = physical_key.unwrap_or(key);
+                        if tab.protocol == ProtocolKind::FerrumDesk {
+                            // Auto-sync Windows clipboard right before Ctrl+V reaches Linux!
+                            if pressed && cur_mods.ctrl && !cur_mods.alt && key == Key::V && !pushed_clipboard_this_frame {
+                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                    if let Ok(txt) = cb.get_text() {
+                                        if !txt.is_empty() {
+                                            let changed = tab
+                                                .fdp
+                                                .as_ref()
+                                                .map(|f| f.last_remote_clipboard != txt)
+                                                .unwrap_or(true);
+                                            if changed {
+                                                if let Some(f) = tab.fdp.as_mut() {
+                                                    f.last_remote_clipboard = txt.clone();
+                                                }
+                                                pending_fdp_cmds.push(FdpInputCmd::ClipboardText(txt));
+                                                pushed_clipboard_this_frame = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(ks) = egui_key_to_x11_keysym(eff_key)
+                                .or_else(|| egui_key_to_x11_keysym(key))
+                            {
+                                pending_fdp_cmds.push(FdpInputCmd::Key {
+                                    keysym: ks,
+                                    evdev_keycode: keysym_to_evdev(ks).unwrap_or(0),
                                     pressed,
-                                    scancode: sc,
-                                    extended: ext,
-                                },
-                            );
-                        }
-                    } else if tab.protocol == ProtocolKind::Vnc {
-                        if let Some(ks) = egui_key_to_x11_keysym(key)
-                            .or_else(|| egui_key_to_x11_keysym(eff_key))
-                        {
-                            mgr.send_vnc_input(tab, VncInputCmd::Key { pressed, keysym: ks });
+                                    modifiers: egui_mods_to_fdp(cur_mods),
+                                });
+                            }
+                        } else if tab.protocol == ProtocolKind::Rdp {
+                            if let Some((sc, ext)) = egui_key_to_scancode(eff_key)
+                                .or_else(|| egui_key_to_scancode(key))
+                            {
+                                mgr.send_ironrdp_input(
+                                    tab,
+                                    RdpInputCmd::Key {
+                                        pressed,
+                                        scancode: sc,
+                                        extended: ext,
+                                    },
+                                );
+                            }
+                        } else if tab.protocol == ProtocolKind::Vnc {
+                            if let Some(ks) = egui_key_to_x11_keysym(key)
+                                .or_else(|| egui_key_to_x11_keysym(eff_key))
+                            {
+                                mgr.send_vnc_input(tab, VncInputCmd::Key { pressed, keysym: ks });
+                            }
                         }
                     }
+                    egui::Event::Text(text)
+                        if tab.protocol == ProtocolKind::FerrumDesk
+                            && !cur_mods.ctrl
+                            && !cur_mods.alt
+                            && !cur_mods.mac_cmd
+                            && text.chars().any(|c| !c.is_ascii()) =>
+                    {
+                        // Direct UTF-8 IME / CJK text injection (Chinese, Japanese, emoji, fullwidth)
+                        pending_fdp_cmds.push(FdpInputCmd::TextInput(text));
+                    }
+                    egui::Event::Paste(text)
+                        if tab.protocol == ProtocolKind::FerrumDesk
+                            && !text.is_empty()
+                            && !pushed_clipboard_this_frame =>
+                    {
+                        if let Some(f) = tab.fdp.as_mut() {
+                            f.last_remote_clipboard = text.clone();
+                        }
+                        pending_fdp_cmds.push(FdpInputCmd::ClipboardText(text));
+                        pushed_clipboard_this_frame = true;
+                    }
+                    _ => {}
                 }
             }
         } else {
@@ -753,7 +1145,16 @@ pub fn render_graphical_pane(
                 .map(|r| r.last_modifiers)
                 .unwrap_or(egui::Modifiers::NONE);
             if prev_mods != egui::Modifiers::NONE {
-                if tab.protocol == ProtocolKind::Rdp {
+                if tab.protocol == ProtocolKind::FerrumDesk {
+                    for (ks, pressed) in diff_modifier_keysyms(prev_mods, egui::Modifiers::NONE) {
+                        pending_fdp_cmds.push(FdpInputCmd::Key {
+                            keysym: ks,
+                            evdev_keycode: keysym_to_evdev(ks).unwrap_or(0),
+                            pressed,
+                            modifiers: FdpModifiers::default(),
+                        });
+                    }
+                } else if tab.protocol == ProtocolKind::Rdp {
                     for (sc, ext, pressed) in
                         diff_modifier_scancodes(prev_mods, egui::Modifiers::NONE)
                     {
@@ -776,6 +1177,10 @@ pub fn render_graphical_pane(
                 }
             }
         }
+    }
+
+    for cmd in pending_fdp_cmds {
+        mgr.send_fdp_input(tab, cmd);
     }
 
     action
@@ -988,7 +1393,7 @@ fn diff_modifier_scancodes(
     out
 }
 
-/// Computes VNC X11 keysym transitions `(keysym, pressed)` when modifier keys change.
+/// Computes VNC / FDP X11 keysym transitions `(keysym, pressed)` when modifier keys change.
 fn diff_modifier_keysyms(prev: egui::Modifiers, cur: egui::Modifiers) -> Vec<(u32, bool)> {
     let mut out = Vec::new();
     let pairs = [
@@ -1003,6 +1408,23 @@ fn diff_modifier_keysyms(prev: egui::Modifiers, cur: egui::Modifiers) -> Vec<(u3
         }
     }
     out
+}
+
+fn egui_mods_to_fdp(m: egui::Modifiers) -> FdpModifiers {
+    let mut bits = 0u16;
+    if m.shift {
+        bits |= FdpModifiers::SHIFT;
+    }
+    if m.ctrl {
+        bits |= FdpModifiers::CTRL;
+    }
+    if m.alt {
+        bits |= FdpModifiers::ALT;
+    }
+    if m.mac_cmd {
+        bits |= FdpModifiers::SUPER;
+    }
+    FdpModifiers(bits)
 }
 
 #[cfg(test)]

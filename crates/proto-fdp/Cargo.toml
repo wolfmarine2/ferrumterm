@@ -1,0 +1,11 @@
+[package]
+name = "proto-fdp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+core-types.workspace = true
+proto-ssh.workspace = true
+tokio.workspace = true
+fdp-protocol.workspace = true

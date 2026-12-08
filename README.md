@@ -31,6 +31,9 @@
   - **Native Embedded GPU (`mstscax.dll`)** *(default)*: Zero-lag hardware rendering, single OS cursor, automatic monitor HiDPI font scaling (`DesktopScaleFactor`), automatic window-fit (`UpdateSessionDisplaySettings`), remote Windows shortcut capture (`Win+D`, `Win+E`, `Win+R`, `Alt+Tab` via `KeyboardHookMode=1`), detachable native OS window (`Detach tab`), and zero-OpenGL pure-Win32 fullscreen host.
   - **Pure-Rust IronRDP** *(fallback)*: Built-in pure-Rust RDP 6.1 client with 60 FPS dirty-rect coalescing.
   - **External `mstsc.exe` launcher**.
+- **FerrumDesk (FDP v1, Linux Remote Desktop)**:
+  - Native pure-Rust client for [FerrumDesk](https://github.com/wolfmarine2/FerrumDesk) (`ferrumd`) supporting **SSH `--stdio` tunnel** (zero extra firewall ports, inherits SSH auth/JumpHosts/proxies + optional automatic `ferrumd` binary upload to `/tmp/ferrumd`) and **Direct TCP (`:14900`)** with BLAKE3 challenge-response auth and SOCKS5/SOCKS4/HTTP proxy dialing.
+  - Content-adaptive hybrid tile decoding (`SolidFill`/`QOI`/`LZ4`/`Zstd`/`JPEG`/`Raw`), `FrameAck` pacing, dynamic resize (`ResizeRequest` + auto-fit), multi-monitor switching, live quality/FPS switching, hardware cursor overlay, dual-code keyboard (X11 KeySym + Linux evdev), direct UTF-8 CJK/IME text injection, bidirectional clipboard sync, and live server telemetry (`FPS` / `kbps`).
 - **Local Shells & WSL2 (`portable-pty` ConPTY)**: Auto-discovers PowerShell 7, Windows PowerShell, CMD, Git Bash, and installed WSL2 Linux distributions.
 - **VNC (RFB 3.8)**, **Telnet (RFC 854 + NAWS)**, and **Serial COM (`serialport`)**.
 
@@ -53,6 +56,7 @@ ferrumterm/
 │   ├── proto-pty/           # Windows ConPTY & local/WSL2 shell discovery
 │   ├── proto-ssh/           # Pure-Rust SSHv2, JumpHost, SOCKS5/4/HTTP proxy, SFTP/SCP, Tunnels
 │   ├── proto-rdp/           # Native GPU mstscax ActiveX host, Win32 fullscreen & IronRDP
+│   ├── proto-fdp/           # Pure-Rust FerrumDesk (FDP v1) client over SSH --stdio & TCP
 │   ├── proto-legacy/        # Pure-Rust VNC (RFB 3.8), Telnet & Serial COM
 │   └── net-tools/           # SSH KeyGen, HTTP daemon, TCP Port Scanner, WoL, X11 sidecar
 ├── assets/                  # Application icon resources

@@ -95,6 +95,14 @@ pub struct SessionFormState {
     pub rdp_width: String,
     pub rdp_height: String,
     pub rdp_keyboard_hook_mode: i32,
+    // FerrumDesk (FDP v1) options
+    pub fdp_transport: String,
+    pub fdp_backend: String,
+    pub fdp_remote_bin: String,
+    pub fdp_local_bin: String,
+    pub fdp_fps: String,
+    pub fdp_quality: String,
+    pub fdp_prefer_zstd: bool,
     // SSH options
     pub syntax_highlight: bool,
     pub sftp_follow_cwd: bool,
@@ -151,6 +159,13 @@ impl SessionFormState {
             rdp_width: "1920".to_string(),
             rdp_height: "1080".to_string(),
             rdp_keyboard_hook_mode: 1,
+            fdp_transport: "ssh_stdio".to_string(),
+            fdp_backend: "auto".to_string(),
+            fdp_remote_bin: String::new(),
+            fdp_local_bin: String::new(),
+            fdp_fps: "30".to_string(),
+            fdp_quality: "85".to_string(),
+            fdp_prefer_zstd: false,
             syntax_highlight: true,
             sftp_follow_cwd: true,
             remote_monitor: true,
@@ -205,6 +220,21 @@ impl SessionFormState {
             rdp_width: s.options.rdp_width.max(800).to_string(),
             rdp_height: s.options.rdp_height.max(600).to_string(),
             rdp_keyboard_hook_mode: s.options.rdp_keyboard_hook_mode.clamp(0, 2),
+            fdp_transport: if s.options.fdp_transport.eq_ignore_ascii_case("tcp") {
+                "tcp".to_string()
+            } else {
+                "ssh_stdio".to_string()
+            },
+            fdp_backend: if s.options.fdp_backend.trim().is_empty() {
+                "auto".to_string()
+            } else {
+                s.options.fdp_backend.clone()
+            },
+            fdp_remote_bin: s.options.fdp_remote_bin.clone().unwrap_or_default(),
+            fdp_local_bin: s.options.fdp_local_bin.clone().unwrap_or_default(),
+            fdp_fps: s.options.fdp_fps.clamp(5, 120).to_string(),
+            fdp_quality: s.options.fdp_quality.clamp(10, 100).to_string(),
+            fdp_prefer_zstd: s.options.fdp_prefer_zstd,
             syntax_highlight: s.options.syntax_highlight,
             sftp_follow_cwd: s.options.sftp_follow_cwd,
             remote_monitor: s.options.remote_monitor,
@@ -909,6 +939,7 @@ fn render_session_form(
         let protos = [
             (ProtocolKind::Ssh, "SSH"),
             (ProtocolKind::Rdp, "RDP"),
+            (ProtocolKind::FerrumDesk, "FerrumDesk"),
             (ProtocolKind::Vnc, "VNC"),
             (ProtocolKind::Telnet, "Telnet"),
             (ProtocolKind::Serial, "串口 COM"),
@@ -918,13 +949,29 @@ fn render_session_form(
         for (p, label) in protos {
             if ui.selectable_label(form.protocol == p, label).clicked() {
                 form.protocol = p;
-                let dp = p.default_port();
-                form.port = if dp > 0 { dp.to_string() } else { String::new() };
+                if p == ProtocolKind::FerrumDesk {
+                    form.port = if form.fdp_transport == "tcp" {
+                        "14900".to_string()
+                    } else {
+                        "22".to_string()
+                    };
+                } else {
+                    let dp = p.default_port();
+                    form.port = if dp > 0 { dp.to_string() } else { String::new() };
+                }
             }
         }
     });
     ui.separator();
 
+    let is_fdp = form.protocol == ProtocolKind::FerrumDesk;
+    let is_fdp_tcp = is_fdp && form.fdp_transport == "tcp";
+    let is_fdp_ssh = is_fdp && !is_fdp_tcp;
+
+    egui::ScrollArea::vertical()
+        .id_salt("session_form_body_scroll")
+        .max_height(520.0)
+        .show(ui, |ui| {
     egui::Grid::new("session_form_grid")
         .num_columns(2)
         .spacing([12.0, 8.0])
@@ -960,6 +1007,36 @@ fn render_session_form(
                     }
                 });
             ui.end_row();
+
+            if is_fdp {
+                ui.label("传输方式:");
+                let prev_t = form.fdp_transport.clone();
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut form.fdp_transport,
+                        "ssh_stdio".to_string(),
+                        "SSH 隧道 (--stdio 推荐)",
+                    );
+                    ui.selectable_value(
+                        &mut form.fdp_transport,
+                        "tcp".to_string(),
+                        "TCP 直连 (--listen :14900)",
+                    );
+                });
+                if form.fdp_transport != prev_t {
+                    if form.fdp_transport == "tcp" {
+                        if form.port.is_empty() || form.port == "22" {
+                            form.port = "14900".to_string();
+                        }
+                        if form.auth_mode == SessionAuthMode::InlinePrivateKey {
+                            form.auth_mode = SessionAuthMode::None;
+                        }
+                    } else if form.port.is_empty() || form.port == "14900" {
+                        form.port = "22".to_string();
+                    }
+                }
+                ui.end_row();
+            }
 
             match form.protocol {
                 ProtocolKind::Serial => {
@@ -1014,7 +1091,9 @@ fn render_session_form(
                     });
                     ui.end_row();
 
-                    if matches!(form.protocol, ProtocolKind::Ssh | ProtocolKind::Rdp | ProtocolKind::Sftp) {
+                    if matches!(form.protocol, ProtocolKind::Ssh | ProtocolKind::Rdp | ProtocolKind::Sftp)
+                        || is_fdp_ssh
+                    {
                         ui.label("用户名:");
                         let user_hint = if form.protocol == ProtocolKind::Rdp {
                             "例如 Administrator 或 DOMAIN\\User"
@@ -1031,15 +1110,21 @@ fn render_session_form(
                 }
             }
 
-            // Auth Section (SSH / RDP / VNC)
+            // Auth Section (SSH / RDP / FerrumDesk / VNC)
             if matches!(
                 form.protocol,
-                ProtocolKind::Ssh | ProtocolKind::Rdp | ProtocolKind::Vnc | ProtocolKind::Sftp
+                ProtocolKind::Ssh
+                    | ProtocolKind::Rdp
+                    | ProtocolKind::FerrumDesk
+                    | ProtocolKind::Vnc
+                    | ProtocolKind::Sftp
             ) {
                 ui.label("认证方式:");
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut form.auth_mode, SessionAuthMode::InlinePassword, "密码");
-                    if matches!(form.protocol, ProtocolKind::Ssh | ProtocolKind::Sftp) {
+                    let pw_lbl = if is_fdp_tcp { "Token 口令" } else { "密码" };
+                    ui.selectable_value(&mut form.auth_mode, SessionAuthMode::InlinePassword, pw_lbl);
+                    if matches!(form.protocol, ProtocolKind::Ssh | ProtocolKind::Sftp) || is_fdp_ssh
+                    {
                         ui.selectable_value(
                             &mut form.auth_mode,
                             SessionAuthMode::InlinePrivateKey,
@@ -1051,17 +1136,23 @@ fn render_session_form(
                         SessionAuthMode::VaultCredential,
                         "已有 Vault 凭据",
                     );
-                    ui.selectable_value(&mut form.auth_mode, SessionAuthMode::None, "连接时询问");
+                    let none_lbl = if is_fdp_tcp { "无认证" } else { "连接时询问" };
+                    ui.selectable_value(&mut form.auth_mode, SessionAuthMode::None, none_lbl);
                 });
                 ui.end_row();
 
                 match form.auth_mode {
                     SessionAuthMode::InlinePassword => {
-                        ui.label("密码:");
+                        ui.label(if is_fdp_tcp { "认证 Token:" } else { "密码:" });
+                        let hint = if is_fdp_tcp {
+                            "可选：服务端启用 --auth-token 时填写 (BLAKE3 挑战-响应)"
+                        } else {
+                            "加密保存到本地 Vault (编辑时留空则保留原密码)"
+                        };
                         ui.add(
                             egui::TextEdit::singleline(&mut form.inline_password)
                                 .password(true)
-                                .hint_text("加密保存到本地 Vault (编辑时留空则保留原密码)")
+                                .hint_text(hint)
                                 .desired_width(360.0),
                         );
                         ui.end_row();
@@ -1155,33 +1246,35 @@ fn render_session_form(
                     ui.selectable_value(&mut form.rdp_keyboard_hook_mode, 0, "本机兼容");
                 });
                 ui.end_row();
-            } else if matches!(form.protocol, ProtocolKind::Ssh | ProtocolKind::Sftp) {
-                ui.label("跳板机:");
-                let jump_lbl = form
-                    .jump_host_id
-                    .as_deref()
-                    .and_then(|jid| sessions.iter().find(|s| s.id == jid))
-                    .map(|s| format!("{} ({})", s.name, s.host))
-                    .unwrap_or_else(|| "(直连，不经过跳板机)".to_string());
-                egui::ComboBox::from_id_salt("sess_jump_pick")
-                    .selected_text(jump_lbl)
-                    .width(360.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut form.jump_host_id, None, "(直连)");
-                        for s in sessions.iter().filter(|s| s.protocol == ProtocolKind::Ssh) {
-                            if form.editing_id.as_deref() == Some(s.id.as_str()) {
-                                continue;
+            } else if matches!(form.protocol, ProtocolKind::Ssh | ProtocolKind::Sftp) || is_fdp {
+                if matches!(form.protocol, ProtocolKind::Ssh | ProtocolKind::Sftp) || is_fdp_ssh {
+                    ui.label("跳板机:");
+                    let jump_lbl = form
+                        .jump_host_id
+                        .as_deref()
+                        .and_then(|jid| sessions.iter().find(|s| s.id == jid))
+                        .map(|s| format!("{} ({})", s.name, s.host))
+                        .unwrap_or_else(|| "(直连，不经过跳板机)".to_string());
+                    egui::ComboBox::from_id_salt("sess_jump_pick")
+                        .selected_text(jump_lbl)
+                        .width(360.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut form.jump_host_id, None, "(直连)");
+                            for s in sessions.iter().filter(|s| s.protocol == ProtocolKind::Ssh) {
+                                if form.editing_id.as_deref() == Some(s.id.as_str()) {
+                                    continue;
+                                }
+                                ui.selectable_value(
+                                    &mut form.jump_host_id,
+                                    Some(s.id.clone()),
+                                    format!("{} ({})", s.name, s.host),
+                                );
                             }
-                            ui.selectable_value(
-                                &mut form.jump_host_id,
-                                Some(s.id.clone()),
-                                format!("{} ({})", s.name, s.host),
-                            );
-                        }
-                    });
-                ui.end_row();
+                        });
+                    ui.end_row();
+                }
 
-                // native Network -> Proxy settings
+                // Network -> Proxy settings (SSH & FerrumDesk)
                 ui.label("代理类型:");
                 let prev_proxy = form.proxy_type;
                 ui.horizontal(|ui| {
@@ -1244,21 +1337,116 @@ fn render_session_form(
                     ui.end_row();
                 }
 
-                ui.label("SSH 增强:");
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut form.syntax_highlight, "语法高亮");
-                    ui.checkbox(&mut form.sftp_follow_cwd, "SFTP 跟随目录");
-                    ui.checkbox(&mut form.remote_monitor, "Linux 状态栏");
-                    ui.checkbox(&mut form.x11_forwarding, "X11 转发");
-                });
-                ui.end_row();
+                if is_fdp {
+                    if is_fdp_ssh {
+                        ui.label("Linux 后端:");
+                        let backend_lbl = match form.fdp_backend.as_str() {
+                            "virtual" => "无头虚拟桌面 (--virtual-session)",
+                            "x11" => "X11 (XShm / XDamage / XRandR)",
+                            "wayland-wlr" => "Wayland wlroots (Sway / Hyprland)",
+                            "wayland-portal" => "Wayland Portal (GNOME / KDE)",
+                            "drm-kms" => "DRM/KMS (无桌面直出)",
+                            _ => "自动探测 (推荐)",
+                        };
+                        egui::ComboBox::from_id_salt("fdp_backend_pick")
+                            .selected_text(backend_lbl)
+                            .width(360.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut form.fdp_backend,
+                                    "auto".to_string(),
+                                    "自动探测 (推荐)",
+                                );
+                                ui.selectable_value(
+                                    &mut form.fdp_backend,
+                                    "virtual".to_string(),
+                                    "无头虚拟桌面 (--virtual-session)",
+                                );
+                                ui.selectable_value(
+                                    &mut form.fdp_backend,
+                                    "x11".to_string(),
+                                    "X11 (XShm / XDamage / XRandR)",
+                                );
+                                ui.selectable_value(
+                                    &mut form.fdp_backend,
+                                    "wayland-wlr".to_string(),
+                                    "Wayland wlroots (Sway / Hyprland)",
+                                );
+                                ui.selectable_value(
+                                    &mut form.fdp_backend,
+                                    "wayland-portal".to_string(),
+                                    "Wayland Portal (GNOME / KDE)",
+                                );
+                                ui.selectable_value(
+                                    &mut form.fdp_backend,
+                                    "drm-kms".to_string(),
+                                    "DRM/KMS (无桌面直出)",
+                                );
+                            });
+                        ui.end_row();
+
+                        ui.label("远端 ferrumd:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.fdp_remote_bin)
+                                .hint_text("留空自动查找 PATH / /tmp/ferrumd / ~/.local/bin/ferrumd")
+                                .desired_width(360.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("自动上传:");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.fdp_local_bin)
+                                    .hint_text("可选：本地 Linux ferrumd 二进制路径，连接时自动上传")
+                                    .desired_width(292.0),
+                            );
+                            if ui.small_button("浏览...").clicked() {
+                                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                    form.fdp_local_bin = p.to_string_lossy().to_string();
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    }
+
+                    ui.label("画质与分辨率:");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut form.rdp_width).desired_width(54.0));
+                        ui.label("×");
+                        ui.add(egui::TextEdit::singleline(&mut form.rdp_height).desired_width(54.0));
+                        ui.label("FPS:");
+                        ui.add(egui::TextEdit::singleline(&mut form.fdp_fps).desired_width(36.0));
+                        ui.label("画质:");
+                        ui.add(egui::TextEdit::singleline(&mut form.fdp_quality).desired_width(36.0));
+                        if is_fdp_ssh {
+                            ui.checkbox(&mut form.fdp_prefer_zstd, "Zstd");
+                        }
+                    });
+                    ui.end_row();
+                } else {
+                    ui.label("SSH 增强:");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut form.syntax_highlight, "语法高亮");
+                        ui.checkbox(&mut form.sftp_follow_cwd, "SFTP 跟随目录");
+                        ui.checkbox(&mut form.remote_monitor, "Linux 状态栏");
+                        ui.checkbox(&mut form.x11_forwarding, "X11 转发");
+                    });
+                    ui.end_row();
+                }
             }
         });
+    });
 
     ui.add_space(6.0);
     if form.protocol == ProtocolKind::Rdp {
         ui.label(
             RichText::new("✓ 默认启用原生 GPU 硬件渲染 + 本机 HiDPI 自适应字体 + 远程 Win+D/Alt+Tab 快捷键直通")
+                .size(11.0)
+                .color(GREEN),
+        );
+    } else if form.protocol == ProtocolKind::FerrumDesk {
+        ui.label(
+            RichText::new("✓ 纯 Rust FerrumDesk (FDP v1)：支持 SSH 隧道免开端口 / TCP 直连、X11/Wayland/虚拟桌面、中文 IME 与双向剪贴板")
                 .size(11.0)
                 .color(GREEN),
         );
@@ -1316,11 +1504,13 @@ fn build_save_outcome(form: &SessionFormState, connect_now: bool) -> ModalOutcom
         form.name.trim().to_string()
     };
 
-    let port = form
-        .port
-        .trim()
-        .parse::<u16>()
-        .unwrap_or_else(|_| form.protocol.default_port());
+    let port = form.port.trim().parse::<u16>().unwrap_or_else(|_| {
+        if form.protocol == ProtocolKind::FerrumDesk && form.fdp_transport != "tcp" {
+            22
+        } else {
+            form.protocol.default_port()
+        }
+    });
 
     let username = {
         let u = form.username.trim();
@@ -1381,6 +1571,27 @@ fn build_save_outcome(form: &SessionFormState, connect_now: bool) -> ModalOutcom
     opts.rdp_width = form.rdp_width.trim().parse().unwrap_or(1920);
     opts.rdp_height = form.rdp_height.trim().parse().unwrap_or(1080);
     opts.rdp_keyboard_hook_mode = form.rdp_keyboard_hook_mode.clamp(0, 2);
+    opts.fdp_transport = if form.fdp_transport == "tcp" {
+        "tcp".to_string()
+    } else {
+        "ssh_stdio".to_string()
+    };
+    opts.fdp_backend = if form.fdp_backend.trim().is_empty() {
+        "auto".to_string()
+    } else {
+        form.fdp_backend.trim().to_string()
+    };
+    opts.fdp_remote_bin = {
+        let s = form.fdp_remote_bin.trim();
+        if s.is_empty() { None } else { Some(s.to_string()) }
+    };
+    opts.fdp_local_bin = {
+        let s = form.fdp_local_bin.trim();
+        if s.is_empty() { None } else { Some(s.to_string()) }
+    };
+    opts.fdp_fps = form.fdp_fps.trim().parse::<u16>().unwrap_or(30).clamp(5, 120);
+    opts.fdp_quality = form.fdp_quality.trim().parse::<u8>().unwrap_or(85).clamp(10, 100);
+    opts.fdp_prefer_zstd = form.fdp_prefer_zstd;
     opts.serial_port = Some(form.serial_port.trim().to_string());
     opts.serial_baud = form.serial_baud.trim().parse().unwrap_or(115200);
     opts.serial_parity = form.serial_parity.clone();
@@ -1400,9 +1611,11 @@ fn build_save_outcome(form: &SessionFormState, connect_now: bool) -> ModalOutcom
 
     let new_cred = match form.auth_mode {
         SessionAuthMode::InlinePassword if !form.inline_password.is_empty() => {
-            // Never default RDP credentials to "root"!
+            // Never default RDP or FerrumDesk TCP token credentials to "root"!
             let cred_user = username.clone().unwrap_or_else(|| {
-                if form.protocol == ProtocolKind::Rdp {
+                if form.protocol == ProtocolKind::Rdp
+                    || (form.protocol == ProtocolKind::FerrumDesk && form.fdp_transport == "tcp")
+                {
                     String::new()
                 } else {
                     "root".to_string()

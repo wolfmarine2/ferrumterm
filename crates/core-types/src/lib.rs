@@ -9,6 +9,7 @@ pub enum ProtocolKind {
     LocalShell,
     Wsl,
     Rdp,
+    FerrumDesk,
     Vnc,
     Telnet,
     Serial,
@@ -21,6 +22,7 @@ impl ProtocolKind {
         match self {
             Self::Ssh | Self::Sftp => 22,
             Self::Rdp => 3389,
+            Self::FerrumDesk => 14900,
             Self::Vnc => 5900,
             Self::Telnet => 23,
             Self::LocalShell | Self::Wsl | Self::Serial | Self::Browser => 0,
@@ -35,7 +37,7 @@ impl ProtocolKind {
     }
 
     pub fn is_graphical(&self) -> bool {
-        matches!(self, Self::Rdp | Self::Vnc)
+        matches!(self, Self::Rdp | Self::FerrumDesk | Self::Vnc)
     }
 }
 
@@ -95,6 +97,27 @@ pub struct SessionOptions {
     /// KeyboardHookMode for native mstscax RDP: 1 = remote always (default), 2 = fullscreen only, 0 = local
     #[serde(default = "default_rdp_keyboard_hook_mode")]
     pub rdp_keyboard_hook_mode: i32,
+    /// FerrumDesk (FDP v1) transport: "ssh_stdio" (default, via SSH exec --stdio) or "tcp" (direct --listen)
+    #[serde(default = "default_fdp_transport")]
+    pub fdp_transport: String,
+    /// FerrumDesk backend choice for `ferrumd --backend`: "auto", "virtual", "x11", "wayland-wlr", "wayland-portal", "drm-kms"
+    #[serde(default = "default_fdp_backend")]
+    pub fdp_backend: String,
+    /// Optional explicit remote path to `ferrumd` binary (empty = auto-discover PATH / /tmp/ferrumd / ~/.local/bin/ferrumd)
+    #[serde(default)]
+    pub fdp_remote_bin: Option<String>,
+    /// Optional local Linux `ferrumd` binary path to auto-upload to `/tmp/ferrumd` over SSH/SFTP before connecting
+    #[serde(default)]
+    pub fdp_local_bin: Option<String>,
+    /// Preferred FerrumDesk frame rate cap (default 30)
+    #[serde(default = "default_fdp_fps")]
+    pub fdp_fps: u16,
+    /// Preferred FerrumDesk adaptive JPEG quality (10..=100, default 85; >=95 lossless)
+    #[serde(default = "default_fdp_quality")]
+    pub fdp_quality: u8,
+    /// Prefer Zstd over LZ4 on lossless tiles for lower WAN bandwidth
+    #[serde(default)]
+    pub fdp_prefer_zstd: bool,
     pub serial_port: Option<String>,
     pub serial_baud: u32,
     pub serial_data_bits: u8,
@@ -131,6 +154,13 @@ impl Default for SessionOptions {
             rdp_height: 800,
             rdp_domain: None,
             rdp_keyboard_hook_mode: default_rdp_keyboard_hook_mode(),
+            fdp_transport: default_fdp_transport(),
+            fdp_backend: default_fdp_backend(),
+            fdp_remote_bin: None,
+            fdp_local_bin: None,
+            fdp_fps: default_fdp_fps(),
+            fdp_quality: default_fdp_quality(),
+            fdp_prefer_zstd: false,
             serial_port: None,
             serial_baud: 115200,
             serial_data_bits: 8,
@@ -146,6 +176,22 @@ impl Default for SessionOptions {
 
 fn default_rdp_keyboard_hook_mode() -> i32 {
     1
+}
+
+fn default_fdp_transport() -> String {
+    "ssh_stdio".to_string()
+}
+
+fn default_fdp_backend() -> String {
+    "auto".to_string()
+}
+
+fn default_fdp_fps() -> u16 {
+    30
+}
+
+fn default_fdp_quality() -> u8 {
+    85
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

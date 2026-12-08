@@ -2,7 +2,7 @@
 
 ## Overview
 
-FerrumTerm is structured as a modular Cargo workspace of 9 pure-Rust crates separating UI rendering, session persistence, terminal stream processing, remote protocols, and networking utilities.
+FerrumTerm is structured as a modular Cargo workspace of 10 pure-Rust crates separating UI rendering, session persistence, terminal stream processing, remote protocols, and networking utilities.
 
 ```mermaid
 flowchart TD
@@ -13,6 +13,7 @@ flowchart TD
     Pty["proto-pty (ConPTY + Local/WSL2 Discovery)"]
     Ssh["proto-ssh (russh + JumpHost + Proxy + SFTP/SCP + Tunnels)"]
     Rdp["proto-rdp (Native GPU mstscax + Pure-Win32 Fullscreen + IronRDP)"]
+    Fdp["proto-fdp (FerrumDesk FDP v1 over SSH --stdio & Direct TCP)"]
     Legacy["proto-legacy (VNC RFB 3.8 + Telnet + Serial COM)"]
     Net["net-tools (KeyGen + HTTP Server + Port Scanner + WoL + X11)"]
 
@@ -22,6 +23,7 @@ flowchart TD
     UI --> Pty
     UI --> Ssh
     UI --> Rdp
+    UI --> Fdp
     UI --> Legacy
     UI --> Net
 
@@ -29,6 +31,8 @@ flowchart TD
     Pty --> Core
     Ssh --> Core
     Rdp --> Legacy
+    Fdp --> Core
+    Fdp --> Ssh
 ```
 
 ## Key Technical Decisions
@@ -51,7 +55,12 @@ flowchart TD
   4. `-L` Local, `-R` Remote, and `-D` Dynamic SOCKS5 port forwarding + X11 reverse channels
 - Built-in pure-Rust async proxy dialer (`SOCKS5` RFC 1928/1929, `SOCKS4/4a`, `HTTP CONNECT` RFC 9110) feeds the tunneled `TcpStream` straight into `russh::client::connect_stream`.
 
-### 4. Zero-Plaintext Encrypted Vault (`vault-store`)
+### 4. Pure-Rust FerrumDesk FDP v1 Client (`proto-fdp`)
+- Integrates the open-source [FerrumDesk](https://github.com/wolfmarine2/FerrumDesk) (`fdp-protocol`) binary wire protocol for high-FPS Linux remote desktop access (X11, Wayland wlroots, Wayland Portal, DRM/KMS, and headless virtual sessions).
+- Supports **SSH `--stdio` tunneling** via `proto-ssh::open_ssh_exec_stdio` (strict stdout/stderr channel separation, inheriting SSH auth, JumpHosts, proxies, and optional automatic upload of a local Linux `ferrumd` binary to `/tmp/ferrumd`) as well as **Direct TCP (`:14900`)** with BLAKE3 challenge-response authentication and SOCKS5/SOCKS4/HTTP proxy dialing.
+- Decodes hybrid tiles (`SolidFill`, `QOI`, `LZ4`, `Zstd`, `JPEG`, `Raw`) straight into RGBA8888, responds with `FrameAck` pacing, and supports dynamic window resize, multi-monitor switching, hardware cursor overlays, dual-code keyboard (X11 KeySym + Linux evdev), direct UTF-8 CJK/IME text input, and bidirectional clipboard sync.
+
+### 5. Zero-Plaintext Encrypted Vault (`vault-store`)
 - Stores session trees, tunnels, and macros in SQLite (`WAL` mode).
 - Encrypts every secret (SSH passwords, private key passphrases, RDP passwords, proxy passwords) with a random 256-bit DEK using **AES-256-GCM** with random 96-bit nonces.
 - By default protects the DEK with Windows **DPAPI** (`CryptProtectData`); optionally wraps the DEK with an **Argon2id**-derived master password KEK.

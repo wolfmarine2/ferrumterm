@@ -1,0 +1,809 @@
+//! Pure-Rust FerrumDesk (FDP v1) remote desktop client crate for FerrumTerm.
+//!
+//! Supports both:
+//! - **SSH `--stdio` tunnel** (zero extra firewall ports, inherits FerrumTerm's SSH auth,
+//!   JumpHosts, SOCKS5/SOCKS4/HTTP proxies, optional auto-upload of local `ferrumd` binary,
+//!   and clean stdout/stderr separation).
+//! - **Direct TCP (`--listen`, default port 14900)** with optional **BLAKE3 challenge-response**
+//!   authentication and SOCKS5/SOCKS4/HTTP proxy dialing.
+
+use anyhow::{anyhow, bail, Context, Result};
+use core_types::ProxyType;
+pub use fdp_protocol::keysym::{char_to_keysym, evdev_to_keysym, from_windows_vk, keysym_to_evdev};
+pub use fdp_protocol::{
+    Capabilities, CodecId, CursorUpdate, DisplayInfo, DisplayTopology, ErrorNotice, FrameUpdate,
+    KeyEvent, Modifiers, MouseButton, QualityHint, ServerHello, ServerStats, DEFAULT_TILE_SIZE,
+    FDP_VERSION_MAJOR, FDP_VERSION_MINOR,
+};
+use fdp_protocol::auth::compute_auth_mac;
+use fdp_protocol::codec::decode_tile_bgra;
+use fdp_protocol::wire::{read_message, write_message};
+use fdp_protocol::{
+    AuthResponse, ClientHello, ClipboardUpdate, FdpMessage, FrameAck, PointerButton, PointerMove,
+    PointerScroll, ResizeRequest, SelectDisplay, TextInput,
+};
+use proto_ssh::{connect_tcp_maybe_via_proxy, open_ssh_exec_stdio, SshConnectTarget};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{mpsc, Mutex};
+
+/// Decoded RGBA8888 dirty tile rectangle ready for direct blit into FerrumTerm's `GraphicalFramebuffer`.
+#[derive(Debug, Clone)]
+pub struct FdpTileRect {
+    pub display_id: u32,
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub desktop_w: u16,
+    pub desktop_h: u16,
+    pub rgba: Vec<u8>,
+}
+
+/// High-level events emitted by an active `FdpSessionHandle` to the UI thread.
+#[derive(Debug, Clone)]
+pub enum FdpClientEvent {
+    Connected(ServerHello),
+    TileBatch {
+        display_id: u32,
+        desktop_w: u16,
+        desktop_h: u16,
+        tiles: Vec<FdpTileRect>,
+    },
+    Cursor(CursorUpdate),
+    Topology(DisplayTopology),
+    ClipboardText(String),
+    Stats(ServerStats),
+    Notice {
+        fatal: bool,
+        message: String,
+    },
+}
+
+/// Outgoing interactive input & control commands sent from the UI to `ferrumd`.
+#[derive(Debug, Clone)]
+pub enum FdpInputCmd {
+    PointerMove {
+        display_id: u32,
+        x: i16,
+        y: i16,
+        display_width: u16,
+        display_height: u16,
+    },
+    PointerButton {
+        button: MouseButton,
+        pressed: bool,
+    },
+    PointerScroll {
+        dx: i16,
+        dy: i16,
+        smooth: bool,
+    },
+    Key {
+        keysym: u32,
+        evdev_keycode: u32,
+        pressed: bool,
+        modifiers: Modifiers,
+    },
+    TextInput(String),
+    Resize {
+        display_id: u32,
+        width: u16,
+        height: u16,
+        scale_millifactor: u32,
+    },
+    SelectDisplay(Option<u32>),
+    QualityHint(QualityHint),
+    ClipboardText(String),
+    Close,
+}
+
+/// Transport configuration for connecting to `ferrumd`.
+#[derive(Clone)]
+pub enum FdpTransport {
+    /// Launch `ferrumd --stdio` over an authenticated SSH `exec` channel (recommended).
+    SshStdio {
+        target: SshConnectTarget,
+        jump_chain: Vec<SshConnectTarget>,
+        backend: String,
+        geometry: (u16, u16),
+        remote_bin: Option<String>,
+        local_bin_upload: Option<String>,
+        fps: u16,
+        quality: u8,
+        prefer_zstd: bool,
+    },
+    /// Connect directly to a `ferrumd --listen` TCP endpoint (supports proxy & BLAKE3 auth token).
+    Tcp {
+        host: String,
+        port: u16,
+        auth_token: Option<String>,
+        proxy_type: ProxyType,
+        proxy_host: Option<String>,
+        proxy_port: u16,
+        proxy_username: Option<String>,
+        proxy_password: Option<String>,
+    },
+}
+
+#[derive(Clone)]
+pub struct FdpConnectConfig {
+    pub client_name: String,
+    pub transport: FdpTransport,
+    pub preferred_fps: u16,
+    pub preferred_quality: u8,
+    pub initial_width: u16,
+    pub initial_height: u16,
+}
+
+/// Builds a POSIX-safe shell command for launching `ferrumd --stdio` over SSH `exec`.
+pub fn build_ferrumd_exec_command(
+    remote_bin: Option<&str>,
+    auto_uploaded_tmp: bool,
+    backend: &str,
+    geometry: (u16, u16),
+    fps: u16,
+    quality: u8,
+    prefer_zstd: bool,
+) -> String {
+    let mut flags = String::from("--stdio");
+    let clean_backend = match backend.trim().to_ascii_lowercase().as_str() {
+        "virtual" => "virtual",
+        "x11" => "x11",
+        "wayland-wlr" | "wayland_wlr" => "wayland-wlr",
+        "wayland-portal" | "wayland_portal" => "wayland-portal",
+        "drm-kms" | "drm_kms" => "drm-kms",
+        _ => "auto",
+    };
+    if clean_backend == "virtual" {
+        flags.push_str(" --virtual-session");
+    } else if clean_backend != "auto" {
+        flags.push_str(&format!(" --backend {clean_backend}"));
+    }
+    let gw = geometry.0.clamp(640, 4096);
+    let gh = geometry.1.clamp(480, 2160);
+    flags.push_str(&format!(
+        " --geometry {gw}x{gh} --fps {} --quality {}",
+        fps.clamp(5, 120),
+        quality.clamp(10, 100)
+    ));
+    if prefer_zstd {
+        flags.push_str(" --prefer-zstd");
+    }
+    if auto_uploaded_tmp {
+        flags.push_str(" --self-cleanup");
+    }
+
+    if let Some(bin) = remote_bin.map(str::trim).filter(|s| !s.is_empty()) {
+        let esc = bin.replace('\'', "'\"'\"'");
+        return format!("exec '{esc}' {flags}");
+    }
+
+    // Auto-discover installed `ferrumd` across $PATH, /tmp/ferrumd, ~/.local/bin/ferrumd, /usr/local/bin/ferrumd
+    format!(
+        "B=$(command -v ferrumd 2>/dev/null || \
+         ([ -x /tmp/ferrumd ] && echo /tmp/ferrumd) || \
+         ([ -x \"$HOME/.local/bin/ferrumd\" ] && echo \"$HOME/.local/bin/ferrumd\") || \
+         ([ -x /usr/local/bin/ferrumd ] && echo /usr/local/bin/ferrumd\") || true); \
+         if [ -z \"$B\" ]; then \
+           echo '未在远端 Linux 找到 ferrumd 可执行文件（已检查 PATH、/tmp/ferrumd、~/.local/bin/ferrumd、/usr/local/bin/ferrumd），请先安装或在会话设置中指定本地 ferrumd 自动上传' >&2; \
+           exit 127; \
+         fi; \
+         exec \"$B\" {flags}"
+    )
+}
+
+pub struct FdpSessionHandle {
+    cmd_tx: mpsc::Sender<FdpInputCmd>,
+    pub server_hello: ServerHello,
+}
+
+impl FdpSessionHandle {
+    pub async fn connect(
+        cfg: FdpConnectConfig,
+        event_tx: mpsc::Sender<FdpClientEvent>,
+        on_close: Box<dyn FnOnce(Option<String>) + Send>,
+    ) -> Result<Self> {
+        match cfg.transport.clone() {
+            FdpTransport::SshStdio {
+                target,
+                jump_chain,
+                backend,
+                geometry,
+                remote_bin,
+                local_bin_upload,
+                fps,
+                quality,
+                prefer_zstd,
+            } => {
+                let local_clean = local_bin_upload
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let auto_upload = local_clean.is_some();
+                let effective_remote_bin = if auto_upload {
+                    Some(
+                        remote_bin
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("/tmp/ferrumd")
+                            .to_string(),
+                    )
+                } else {
+                    remote_bin
+                };
+                let upload_pair = local_clean.map(|l| {
+                    let r = effective_remote_bin
+                        .clone()
+                        .unwrap_or_else(|| "/tmp/ferrumd".to_string());
+                    (l, r)
+                });
+                let exec_cmd = build_ferrumd_exec_command(
+                    effective_remote_bin.as_deref(),
+                    auto_upload && effective_remote_bin.as_deref() == Some("/tmp/ferrumd"),
+                    &backend,
+                    geometry,
+                    fps,
+                    quality,
+                    prefer_zstd,
+                );
+                let (stream, stderr_tail) =
+                    open_ssh_exec_stdio(target, jump_chain, exec_cmd, upload_pair).await?;
+                Self::connect_stream(stream, cfg, None, Some(stderr_tail), event_tx, on_close).await
+            }
+            FdpTransport::Tcp {
+                host,
+                port,
+                auth_token,
+                proxy_type,
+                proxy_host,
+                proxy_port,
+                proxy_username,
+                proxy_password,
+            } => {
+                let tcp = connect_tcp_maybe_via_proxy(
+                    &host,
+                    port,
+                    proxy_type,
+                    proxy_host.as_deref(),
+                    proxy_port,
+                    proxy_username.as_deref(),
+                    proxy_password.as_deref(),
+                )
+                .await
+                .with_context(|| format!("无法连接 FerrumDesk 服务端 {host}:{port}"))?;
+                let _ = tcp.set_nodelay(true);
+                Self::connect_stream(tcp, cfg, auth_token, None, event_tx, on_close).await
+            }
+        }
+    }
+
+    pub async fn connect_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        stream: S,
+        cfg: FdpConnectConfig,
+        auth_token: Option<String>,
+        stderr_tail: Option<Arc<Mutex<String>>>,
+        event_tx: mpsc::Sender<FdpClientEvent>,
+        on_close: Box<dyn FnOnce(Option<String>) + Send>,
+    ) -> Result<Self> {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+
+        let hello = ClientHello {
+            protocol_major: FDP_VERSION_MAJOR,
+            protocol_minor: FDP_VERSION_MINOR,
+            client_name: cfg.client_name,
+            supported_codecs: CodecId::default_pure_rust(),
+            capabilities: Capabilities::all_standard(),
+            preferred_fps: cfg.preferred_fps.clamp(5, 120),
+            preferred_quality: cfg.preferred_quality.clamp(10, 100),
+            tile_size: DEFAULT_TILE_SIZE,
+            initial_width: cfg.initial_width,
+            initial_height: cfg.initial_height,
+        };
+
+        if let Err(e) = write_message(&mut writer, &FdpMessage::ClientHello(hello)).await {
+            return Err(append_stderr(
+                anyhow!("发送 FDP ClientHello 失败: {e}"),
+                stderr_tail.as_ref(),
+            )
+            .await);
+        }
+
+        let server_hello = match read_message(&mut reader).await {
+            Ok(FdpMessage::ServerHello(sh)) => sh,
+            Ok(FdpMessage::ErrorNotice(err)) => {
+                bail!("FerrumDesk 服务端拒绝握手 ({}): {}", err.code, err.message);
+            }
+            Ok(other) => {
+                bail!("期望 ServerHello，但收到 {:?}", other.msg_type());
+            }
+            Err(e) => {
+                return Err(append_stderr(
+                    anyhow!("读取 FDP ServerHello 失败: {e}"),
+                    stderr_tail.as_ref(),
+                )
+                .await);
+            }
+        };
+
+        if server_hello.auth_required {
+            let token = auth_token
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("FerrumDesk 服务端已启用 --auth-token，请在会话密码/Token 栏填写认证口令"))?;
+            let challenge = match read_message(&mut reader).await? {
+                FdpMessage::AuthChallenge(c) => c,
+                other => bail!("期望 AuthChallenge，但收到 {:?}", other.msg_type()),
+            };
+            let mac = compute_auth_mac(token, &challenge.nonce);
+            write_message(&mut writer, &FdpMessage::AuthResponse(AuthResponse { mac })).await?;
+            match read_message(&mut reader).await? {
+                FdpMessage::AuthResult(res) if res.accepted => {}
+                FdpMessage::AuthResult(res) => {
+                    bail!("FerrumDesk BLAKE3 Token 认证失败: {}", res.reason);
+                }
+                other => bail!("期望 AuthResult，但收到 {:?}", other.msg_type()),
+            }
+        }
+
+        let _ = event_tx.send(FdpClientEvent::Connected(server_hello.clone())).await;
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<FdpInputCmd>(256);
+        let server_hello_ret = server_hello.clone();
+
+        tokio::spawn(async move {
+            let mut clipboard_seq: u64 = 0;
+            let mut close_err: Option<String> = None;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    cmd = cmd_rx.recv() => {
+                        let Some(cmd) = cmd else {
+                            let _ = write_message(&mut writer, &FdpMessage::Disconnect { reason: "client closed".into() }).await;
+                            break;
+                        };
+                        match cmd {
+                            FdpInputCmd::Close => {
+                                let _ = write_message(&mut writer, &FdpMessage::Disconnect { reason: "user disconnect".into() }).await;
+                                break;
+                            }
+                            FdpInputCmd::PointerMove { display_id, x, y, display_width, display_height } => {
+                                let norm_x = if display_width > 1 {
+                                    ((u32::from(x.max(0) as u16) * 65535) / u32::from(display_width - 1)).min(65535) as u16
+                                } else { 0 };
+                                let norm_y = if display_height > 1 {
+                                    ((u32::from(y.max(0) as u16) * 65535) / u32::from(display_height - 1)).min(65535) as u16
+                                } else { 0 };
+                                if write_message(&mut writer, &FdpMessage::PointerMove(PointerMove {
+                                    display_id, x, y, normalized_x: norm_x, normalized_y: norm_y,
+                                })).await.is_err() {
+                                    break;
+                                }
+                            }
+                            FdpInputCmd::PointerButton { button, pressed } => {
+                                if write_message(&mut writer, &FdpMessage::PointerButton(PointerButton { button, pressed })).await.is_err() {
+                                    break;
+                                }
+                            }
+                            FdpInputCmd::PointerScroll { dx, dy, smooth } => {
+                                if write_message(&mut writer, &FdpMessage::PointerScroll(PointerScroll { dx, dy, smooth })).await.is_err() {
+                                    break;
+                                }
+                            }
+                            FdpInputCmd::Key { keysym, evdev_keycode, pressed, modifiers } => {
+                                if write_message(&mut writer, &FdpMessage::KeyEvent(KeyEvent {
+                                    keysym, evdev_keycode, pressed, modifiers,
+                                })).await.is_err() {
+                                    break;
+                                }
+                            }
+                            FdpInputCmd::TextInput(text) => {
+                                if !text.is_empty() {
+                                    if write_message(&mut writer, &FdpMessage::TextInput(TextInput { text })).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            FdpInputCmd::Resize { display_id, width, height, scale_millifactor } => {
+                                if write_message(&mut writer, &FdpMessage::ResizeRequest(ResizeRequest {
+                                    display_id, width, height, scale_millifactor,
+                                })).await.is_err() {
+                                    break;
+                                }
+                            }
+                            FdpInputCmd::SelectDisplay(display_id) => {
+                                if write_message(&mut writer, &FdpMessage::SelectDisplay(SelectDisplay { display_id })).await.is_err() {
+                                    break;
+                                }
+                            }
+                            FdpInputCmd::QualityHint(hint) => {
+                                if write_message(&mut writer, &FdpMessage::QualityHint(hint)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            FdpInputCmd::ClipboardText(text) => {
+                                clipboard_seq += 1;
+                                if write_message(&mut writer, &FdpMessage::ClipboardUpdate(ClipboardUpdate {
+                                    mime_type: "text/plain;charset=utf-8".into(),
+                                    sequence: clipboard_seq,
+                                    data: text.into_bytes(),
+                                })).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    msg_res = read_message(&mut reader) => {
+                        match msg_res {
+                            Ok(FdpMessage::FrameUpdate(update)) => {
+                                let t0 = Instant::now();
+                                let mut tiles = Vec::with_capacity(update.tiles.len());
+                                for tile in &update.tiles {
+                                    match decode_tile_bgra(tile) {
+                                        Ok(mut px) => {
+                                            // Convert wire BGRA8888 -> straight RGBA8888 in-place!
+                                            for chunk in px.chunks_exact_mut(4) {
+                                                chunk.swap(0, 2);
+                                                chunk[3] = 255;
+                                            }
+                                            tiles.push(FdpTileRect {
+                                                display_id: update.display_id,
+                                                x: tile.x,
+                                                y: tile.y,
+                                                width: tile.width,
+                                                height: tile.height,
+                                                desktop_w: update.width,
+                                                desktop_h: update.height,
+                                                rgba: px,
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let _ = event_tx.send(FdpClientEvent::Notice {
+                                                fatal: false,
+                                                message: format!("瓦片解码失败: {e}"),
+                                            }).await;
+                                        }
+                                    }
+                                }
+                                let decode_us = t0.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+                                let _ = write_message(&mut writer, &FdpMessage::FrameAck(FrameAck {
+                                    frame_id: update.frame_id,
+                                    decode_time_us: decode_us,
+                                })).await;
+                                if !tiles.is_empty() || update.full_frame {
+                                    if event_tx.send(FdpClientEvent::TileBatch {
+                                        display_id: update.display_id,
+                                        desktop_w: update.width,
+                                        desktop_h: update.height,
+                                        tiles,
+                                    }).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(FdpMessage::CursorUpdate(cur)) => {
+                                let _ = event_tx.send(FdpClientEvent::Cursor(cur)).await;
+                            }
+                            Ok(FdpMessage::DisplayTopology(topo)) => {
+                                let _ = event_tx.send(FdpClientEvent::Topology(topo)).await;
+                            }
+                            Ok(FdpMessage::ClipboardUpdate(cb)) => {
+                                if cb.mime_type.starts_with("text/") {
+                                    if let Ok(text) = String::from_utf8(cb.data) {
+                                        let _ = event_tx.send(FdpClientEvent::ClipboardText(text)).await;
+                                    }
+                                }
+                            }
+                            Ok(FdpMessage::ServerStats(stats)) => {
+                                let _ = event_tx.send(FdpClientEvent::Stats(stats)).await;
+                            }
+                            Ok(FdpMessage::Ping(p)) => {
+                                let _ = write_message(&mut writer, &FdpMessage::Pong(p)).await;
+                            }
+                            Ok(FdpMessage::ErrorNotice(err)) => {
+                                let fatal = err.fatal;
+                                let msg = format!("FerrumDesk ({}): {}", err.code, err.message);
+                                let _ = event_tx.send(FdpClientEvent::Notice { fatal, message: msg.clone() }).await;
+                                if fatal {
+                                    close_err = Some(msg);
+                                    break;
+                                }
+                            }
+                            Ok(FdpMessage::Disconnect { reason }) => {
+                                if !reason.is_empty() {
+                                    close_err = Some(format!("远端已断开: {reason}"));
+                                }
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(fdp_protocol::ProtocolError::ConnectionClosed) => {
+                                if let Some(ref st) = stderr_tail {
+                                    let diag = st.lock().await.trim().to_string();
+                                    if !diag.is_empty() {
+                                        close_err = Some(format!("连接关闭: {diag}"));
+                                    }
+                                }
+                                break;
+                            }
+                            Err(e) => {
+                                close_err = Some(
+                                    append_stderr(anyhow!("FDP 协议流异常: {e}"), stderr_tail.as_ref())
+                                        .await
+                                        .to_string(),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            on_close(close_err);
+        });
+
+        Ok(Self {
+            cmd_tx,
+            server_hello: server_hello_ret,
+        })
+    }
+
+    pub fn try_send(&self, cmd: FdpInputCmd) {
+        let _ = self.cmd_tx.try_send(cmd);
+    }
+
+    pub fn close(&self) {
+        let _ = self.cmd_tx.try_send(FdpInputCmd::Close);
+    }
+}
+
+async fn append_stderr(err: anyhow::Error, stderr_tail: Option<&Arc<Mutex<String>>>) -> anyhow::Error {
+    if let Some(st) = stderr_tail {
+        // Give stderr pump a brief moment to flush remote error banner if process just exited
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let diag = st.lock().await.trim().to_string();
+        if !diag.is_empty() {
+            let last_lines: Vec<&str> = diag.lines().rev().take(4).collect();
+            let snippet = last_lines.into_iter().rev().collect::<Vec<_>>().join(" | ");
+            return anyhow!("{err}\n远端输出: {snippet}");
+        }
+    }
+    err
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fdp_protocol::auth::verify_auth_mac;
+    use fdp_protocol::codec::{HybridEncoderConfig, HybridTileEncoder};
+    use fdp_protocol::{AuthChallenge, AuthResult, PixelFormat};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn fdp_tcp_client_roundtrip_auth_tiles_clipboard_and_input() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "ferrum-test-secret-2026".to_string();
+        let srv_token = token.clone();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let hello = read_message(&mut sock).await.unwrap();
+            assert!(matches!(hello, FdpMessage::ClientHello(_)));
+
+            let sh = ServerHello {
+                protocol_major: FDP_VERSION_MAJOR,
+                protocol_minor: FDP_VERSION_MINOR,
+                server_name: "ferrumd-mock/0.1".into(),
+                backend_name: "x11".into(),
+                desktop_env: "GNOME".into(),
+                display_server: "x11".into(),
+                hostname: "linux-box".into(),
+                os_pretty_name: "Ubuntu 24.04".into(),
+                negotiated_codecs: CodecId::default_pure_rust(),
+                negotiated_capabilities: Capabilities::all_standard(),
+                tile_size: 64,
+                displays: vec![DisplayInfo {
+                    id: 1,
+                    name: "DP-1".into(),
+                    x: 0,
+                    y: 0,
+                    width: 128,
+                    height: 64,
+                    scale_millifactor: 1000,
+                    refresh_mhz: 60000,
+                    is_primary: true,
+                }],
+                auth_required: true,
+            };
+            write_message(&mut sock, &FdpMessage::ServerHello(sh))
+                .await
+                .unwrap();
+
+            let nonce = [0x42u8; 32];
+            write_message(
+                &mut sock,
+                &FdpMessage::AuthChallenge(AuthChallenge {
+                    nonce,
+                    realm: "ferrumd".into(),
+                }),
+            )
+            .await
+            .unwrap();
+            let resp = read_message(&mut sock).await.unwrap();
+            let FdpMessage::AuthResponse(ar) = resp else {
+                panic!("expected AuthResponse");
+            };
+            assert!(verify_auth_mac(&srv_token, &nonce, &ar.mac));
+            write_message(
+                &mut sock,
+                &FdpMessage::AuthResult(AuthResult {
+                    accepted: true,
+                    reason: "ok".into(),
+                }),
+            )
+            .await
+            .unwrap();
+
+            // Send a 128x64 BGRA frame (left 64x64 pure red BGRA=[0,0,255,255], right 64x64 pure green BGRA=[0,255,0,255])
+            let mut bgra = vec![0u8; 128 * 64 * 4];
+            for y in 0..64 {
+                for x in 0..128 {
+                    let off = (y * 128 + x) * 4;
+                    if x < 64 {
+                        bgra[off] = 0;
+                        bgra[off + 1] = 0;
+                        bgra[off + 2] = 255;
+                        bgra[off + 3] = 255;
+                    } else {
+                        bgra[off] = 0;
+                        bgra[off + 1] = 255;
+                        bgra[off + 2] = 0;
+                        bgra[off + 3] = 255;
+                    }
+                }
+            }
+            let mut enc = HybridTileEncoder::new(HybridEncoderConfig::default());
+            let (tiles, full_frame, _) = enc
+                .encode_frame(&bgra, 128, 64, 128 * 4, PixelFormat::Bgra8888, None, true)
+                .unwrap();
+            write_message(
+                &mut sock,
+                &FdpMessage::FrameUpdate(FrameUpdate {
+                    frame_id: 1,
+                    timestamp_us: 1000,
+                    display_id: 1,
+                    width: 128,
+                    height: 64,
+                    full_frame,
+                    tiles,
+                }),
+            )
+            .await
+            .unwrap();
+
+            // Send remote clipboard text
+            write_message(
+                &mut sock,
+                &FdpMessage::ClipboardUpdate(ClipboardUpdate {
+                    mime_type: "text/plain;charset=utf-8".into(),
+                    sequence: 1,
+                    data: "你好 FerrumDesk".as_bytes().to_vec(),
+                }),
+            )
+            .await
+            .unwrap();
+
+            // Expect FrameAck + TextInput from client
+            let mut got_ack = false;
+            let mut got_text = false;
+            for _ in 0..4 {
+                match read_message(&mut sock).await.unwrap() {
+                    FdpMessage::FrameAck(ack) => {
+                        assert_eq!(ack.frame_id, 1);
+                        got_ack = true;
+                    }
+                    FdpMessage::TextInput(ti) => {
+                        assert_eq!(ti.text, "中文输入");
+                        got_text = true;
+                    }
+                    FdpMessage::Disconnect { .. } => break,
+                    _ => {}
+                }
+                if got_ack && got_text {
+                    break;
+                }
+            }
+            assert!(got_ack && got_text);
+        });
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        let handle = FdpSessionHandle::connect(
+            FdpConnectConfig {
+                client_name: "FerrumTerm-Test/0.1".into(),
+                transport: FdpTransport::Tcp {
+                    host: "127.0.0.1".into(),
+                    port,
+                    auth_token: Some(token),
+                    proxy_type: ProxyType::None,
+                    proxy_host: None,
+                    proxy_port: 0,
+                    proxy_username: None,
+                    proxy_password: None,
+                },
+                preferred_fps: 30,
+                preferred_quality: 85,
+                initial_width: 0,
+                initial_height: 0,
+            },
+            ev_tx,
+            Box::new(|_| {}),
+        )
+        .await
+        .expect("FDP TCP connect failed");
+
+        assert_eq!(handle.server_hello.hostname, "linux-box");
+        assert_eq!(handle.server_hello.backend_name, "x11");
+
+        // Receive Connected, TileBatch, ClipboardText
+        let mut got_red = false;
+        let mut got_green = false;
+        let mut got_clip = false;
+        for _ in 0..4 {
+            if let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    FdpClientEvent::TileBatch { tiles, .. } => {
+                        for t in tiles {
+                            if t.x == 0 && t.rgba.len() >= 4 {
+                                // BGRA [0,0,255,255] -> RGBA [255,0,0,255]
+                                assert_eq!(&t.rgba[0..4], &[255, 0, 0, 255]);
+                                got_red = true;
+                            }
+                            if t.x == 64 && t.rgba.len() >= 4 {
+                                // BGRA [0,255,0,255] -> RGBA [0,255,0,255]
+                                assert_eq!(&t.rgba[0..4], &[0, 255, 0, 255]);
+                                got_green = true;
+                            }
+                        }
+                    }
+                    FdpClientEvent::ClipboardText(s) => {
+                        assert_eq!(s, "你好 FerrumDesk");
+                        got_clip = true;
+                    }
+                    _ => {}
+                }
+            }
+            if got_red && got_green && got_clip {
+                break;
+            }
+        }
+        assert!(got_red && got_green && got_clip);
+
+        handle.try_send(FdpInputCmd::TextInput("中文输入".into()));
+        srv.await.unwrap();
+        handle.close();
+    }
+
+    #[test]
+    fn ferrumd_exec_command_builds_flags_cleanly() {
+        let cmd = build_ferrumd_exec_command(
+            Some("/tmp/ferrumd"),
+            true,
+            "virtual",
+            (1920, 1080),
+            60,
+            90,
+            true,
+        );
+        assert!(cmd.contains("exec '/tmp/ferrumd' --stdio"));
+        assert!(cmd.contains("--virtual-session"));
+        assert!(cmd.contains("--geometry 1920x1080"));
+        assert!(cmd.contains("--fps 60"));
+        assert!(cmd.contains("--quality 90"));
+        assert!(cmd.contains("--prefer-zstd"));
+        assert!(cmd.contains("--self-cleanup"));
+    }
+}

@@ -82,7 +82,7 @@ pub fn render_sessions_sidebar(
     ui.horizontal(|ui| {
         if ui
             .small_button("＋ 会话")
-            .on_hover_text("新建远程会话 (SSH / RDP / VNC / Telnet / Serial)")
+            .on_hover_text("新建远程会话 (SSH / RDP / FerrumDesk / VNC / Telnet / Serial)")
             .clicked()
         {
             actions.push(SidebarAction::NewSession {
