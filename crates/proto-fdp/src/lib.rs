@@ -16,7 +16,7 @@ pub use fdp_protocol::{
     FDP_VERSION_MAJOR, FDP_VERSION_MINOR,
 };
 use fdp_protocol::auth::compute_auth_mac;
-use fdp_protocol::codec::decode_tile_bgra;
+use fdp_protocol::codec::{decode_tile_bgra, H264Decoder};
 use fdp_protocol::wire::{read_message, write_message};
 use fdp_protocol::{
     AuthResponse, ClientHello, ClipboardUpdate, FdpMessage, FrameAck, PointerButton, PointerMove,
@@ -53,6 +53,13 @@ pub enum FdpClientEvent {
         desktop_w: u16,
         desktop_h: u16,
         tiles: Vec<FdpTileRect>,
+    },
+    /// Decoded H.264 whole-frame RGBA, ready for full texture upload.
+    VideoFrame {
+        display_id: u32,
+        width: u16,
+        height: u16,
+        rgba: Vec<u8>,
     },
     Cursor(CursorUpdate),
     Topology(DisplayTopology),
@@ -486,6 +493,7 @@ impl FdpSessionHandle {
         let reader_wire_tx = wire_tx;
         let reader_task = tokio::spawn(async move {
             let mut close_err: Option<String> = None;
+            let mut h264_decoder = H264Decoder::new();
 
             loop {
                 match read_message(&mut reader).await {
@@ -540,6 +548,50 @@ impl FdpSessionHandle {
                                 .is_err()
                             {
                                 break;
+                            }
+                        }
+                    }
+                    Ok(FdpMessage::VideoFrame(vf)) => {
+                        let t0 = Instant::now();
+                        match h264_decoder.decode(&vf.data) {
+                            Ok(Some((w, h, rgba))) => {
+                                let decode_us =
+                                    t0.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+                                let _ = reader_wire_tx
+                                    .send(FdpMessage::FrameAck(FrameAck {
+                                        frame_id: vf.frame_id,
+                                        decode_time_us: decode_us,
+                                    }))
+                                    .await;
+                                if event_tx
+                                    .send(FdpClientEvent::VideoFrame {
+                                        display_id: vf.display_id,
+                                        width: w,
+                                        height: h,
+                                        rgba: rgba.to_vec(),
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(None) => {
+                                // SPS/PPS-only packet, no picture yet
+                                let _ = reader_wire_tx
+                                    .send(FdpMessage::FrameAck(FrameAck {
+                                        frame_id: vf.frame_id,
+                                        decode_time_us: 0,
+                                    }))
+                                    .await;
+                            }
+                            Err(e) => {
+                                let _ = event_tx
+                                    .send(FdpClientEvent::Notice {
+                                        fatal: false,
+                                        message: format!("H.264 解码失败: {e}"),
+                                    })
+                                    .await;
                             }
                         }
                     }

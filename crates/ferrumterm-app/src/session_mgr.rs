@@ -331,6 +331,13 @@ pub enum AppEvent {
         desktop_h: u16,
         tiles: Vec<FdpTileRect>,
     },
+    FdpVideoFrame {
+        runtime_id: Uuid,
+        display_id: u32,
+        width: u16,
+        height: u16,
+        rgba: Vec<u8>,
+    },
     FdpCursor {
         runtime_id: Uuid,
         cursor: CursorUpdate,
@@ -1274,6 +1281,18 @@ impl SessionManager {
                                     desktop_w,
                                     desktop_h,
                                     tiles,
+                                },
+                                FdpClientEvent::VideoFrame {
+                                    display_id,
+                                    width,
+                                    height,
+                                    rgba,
+                                } => AppEvent::FdpVideoFrame {
+                                    runtime_id: id,
+                                    display_id,
+                                    width,
+                                    height,
+                                    rgba,
                                 },
                                 FdpClientEvent::Cursor(cursor) => {
                                     AppEvent::FdpCursor { runtime_id: id, cursor }

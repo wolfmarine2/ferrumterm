@@ -453,6 +453,36 @@ impl FerrumTermApp {
                         }
                     }
                 }
+                AppEvent::FdpVideoFrame {
+                    runtime_id,
+                    display_id,
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    if let Some(tab) = self.tabs.get_mut(&runtime_id) {
+                        if let Some(gfx) = tab.gfx.as_mut() {
+                            if width != gfx.width || height != gfx.height {
+                                *gfx = session_mgr::GraphicalFramebuffer::new(width, height);
+                            }
+                            gfx.rgba.copy_from_slice(&rgba);
+                            gfx.dirty = true;
+                            gfx.full_dirty = true;
+                        }
+                        if width > 0 && height > 0 {
+                            if let Some(rdp) = tab.rdp.as_mut() {
+                                rdp.desktop_w = u32::from(width);
+                                rdp.desktop_h = u32::from(height);
+                            }
+                        }
+                        if let Some(fdp) = tab.fdp.as_mut() {
+                            if fdp.active_display_id == 0 && display_id != 0 {
+                                fdp.active_display_id = display_id;
+                            }
+                            fdp.all_black_frames = 0;
+                        }
+                    }
+                }
                 AppEvent::FdpCursor { runtime_id, cursor } => {
                     if let Some(tab) = self.tabs.get_mut(&runtime_id) {
                         if let Some(fdp) = tab.fdp.as_mut() {
