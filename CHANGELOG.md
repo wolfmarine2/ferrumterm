@@ -2,6 +2,11 @@
 
 All notable changes to **FerrumTerm** are documented in this file.
 
+## [0.1.10] - 2026-12-09
+
+### Improved
+- **FerrumDesk 默认帧率 30 → 60 FPS**：新会话与默认配置的目标帧率由 30 提升至 60 FPS（会话表单默认值同步更新）。此前默认 30 FPS 是"帧数很低"的直接原因——服务端按客户端请求节流。已保存的旧会话仍保留原值，可在会话设置或工具栏 FPS 按钮（30→60→120→160 循环）调整。
+
 ## [0.1.9] - 2026-12-09
 
 ### Fixed

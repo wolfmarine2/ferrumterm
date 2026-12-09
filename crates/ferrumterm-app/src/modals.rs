@@ -163,7 +163,7 @@ impl SessionFormState {
             fdp_backend: "auto".to_string(),
             fdp_remote_bin: String::new(),
             fdp_local_bin: String::new(),
-            fdp_fps: "30".to_string(),
+            fdp_fps: "60".to_string(),
             fdp_quality: "85".to_string(),
             fdp_prefer_zstd: false,
             syntax_highlight: true,

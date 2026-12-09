@@ -187,7 +187,7 @@ fn default_fdp_backend() -> String {
 }
 
 fn default_fdp_fps() -> u16 {
-    30
+    60
 }
 
 fn default_fdp_quality() -> u8 {
