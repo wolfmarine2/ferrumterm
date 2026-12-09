@@ -2,6 +2,15 @@
 
 All notable changes to **FerrumTerm** are documented in this file.
 
+## [0.1.13] - 2026-12-09
+
+### Changed
+- **H.264 解码切换到 OpenH264**：随 `fdp-protocol` 升级，H.264 编解码由纯 Rust `rusty_h264` 换成 Cisco **OpenH264**（BSD-2）。服务端编码实测 **199.7ms → 17.6ms（11.3×）**，码流小约 7 倍；客户端解码同步受益。
+- **视频模式成为服务端默认**（`--video h264`），瓦片路径仍可用 `--video tiles` 保留（文字像素级锐利、带宽最低）。
+- **服务端帧确认窗口放宽**（视频模式 6–12 帧在途）：1080p **29.4 → 52.3 FPS**，1440p **17.5 → 32.9 FPS**。
+
+> 需同步升级服务端至 **[FerrumDesk v0.1.11](https://github.com/wolfmarine2/FerrumDesk/releases/tag/v0.1.11)**。
+
 ## [0.1.12] - 2026-12-09
 
 ### Fixed
