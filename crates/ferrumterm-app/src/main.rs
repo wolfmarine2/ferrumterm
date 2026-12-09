@@ -1411,12 +1411,16 @@ impl FerrumTermApp {
                     self.is_fullscreen,
                     modal_open,
                     placements,
+                    is_focused_pane,
                 )
             } else {
                 None
             };
             if let Some(act) = rdp_action {
                 match act {
+                    RdpToolbarAction::PaneFocused => {
+                        self.focused_pane = pane_idx;
+                    }
                     RdpToolbarAction::OpenPasswordModal {
                         runtime_id,
                         session_id,

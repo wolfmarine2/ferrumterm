@@ -2,6 +2,13 @@
 
 All notable changes to **FerrumTerm** are documented in this file.
 
+## [0.1.9] - 2026-12-09
+
+### Fixed
+- **FerrumDesk 键盘无法输入（图形面板焦点）**:
+  - 图形远程桌面面板此前只有在点击画布后才获得键盘焦点，且点击不会把所在窗格设为键盘活动窗格——分屏/切换标签后按键会落入终端窗格或被丢弃。现在活动图形面板在无其他焦点持有者时**自动获取键盘焦点**（与终端面板行为一致），点击画布同时更新 `focused_pane`，连接后即可直接打字。
+- **配套服务端卡顿修复**：需同步升级 **[FerrumDesk v0.1.6](https://github.com/wolfmarine2/FerrumDesk/releases/tag/v0.1.6)**——H.264 软编改为 `--video h264` 显式开启，默认恢复 rayon 并行瓦片流（低 CPU、文字锐利），消除 v0.1.5 默认软编导致的逐帧卡顿。
+
 ## [0.1.8] - 2026-12-09
 
 ### Added

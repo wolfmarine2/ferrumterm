@@ -37,6 +37,8 @@ pub enum RdpToolbarAction {
         session_id: Option<String>,
         mode: i32,
     },
+    /// The graphical canvas was clicked/dragged — the owning pane should become keyboard-active.
+    PaneFocused,
 }
 
 /// Renders either Native GPU Embedded RDP (`mstscax`), Pure-Rust IronRDP, or Pure-Rust VNC
@@ -48,6 +50,7 @@ pub fn render_graphical_pane(
     is_fullscreen: bool,
     modal_open: bool,
     placements: &mut Vec<NativeRdpPlacement>,
+    is_active_pane: bool,
 ) -> Option<RdpToolbarAction> {
     let mut action = None;
     let tab_id = tab.id;
@@ -1045,6 +1048,15 @@ pub fn render_graphical_pane(
     }
     let focus_id = ui.make_persistent_id(("gfx_focus", tab_id));
     if interact_resp.clicked() || interact_resp.drag_started() {
+        ui.memory_mut(|m| m.request_focus(focus_id));
+        action = Some(RdpToolbarAction::PaneFocused);
+    } else if is_active_pane
+        && !modal_open
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.memory(|m| m.focused().is_none())
+    {
+        // Auto-focus the active graphical pane when nothing else holds keyboard focus,
+        // mirroring terminal panes so typing works immediately after connecting/switching tabs.
         ui.memory_mut(|m| m.request_focus(focus_id));
     }
 
