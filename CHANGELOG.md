@@ -2,6 +2,14 @@
 
 All notable changes to **FerrumTerm** are documented in this file.
 
+## [0.1.8] - 2026-12-09
+
+### Added
+- **FerrumDesk H.264 Video Stream (FDP 1.1)**:
+  - `proto-fdp` now negotiates `VIDEO_STREAM_H264` + `CodecId::H264` and receives the new `VideoFrame` message, decoding complete Annex-B access units with the pure-Rust `rusty_h264` decoder (via `fdp-protocol::codec::H264Decoder`) and sending paced `FrameAck`s.
+  - Decoded whole-frame RGBA is blitted into `GraphicalFramebuffer` with a full dirty-texture upload; tile (`FrameUpdate`) rendering remains fully supported and is used automatically whenever the server falls back or an older `ferrumd` is detected.
+  - Requires companion server **[FerrumDesk v0.1.5](https://github.com/wolfmarine2/FerrumDesk/releases/tag/v0.1.5)** for H.264 streaming; older servers continue to work over the hybrid tile path.
+
 ## [0.1.7] - 2026-12-08
 
 ### Added & Improved
