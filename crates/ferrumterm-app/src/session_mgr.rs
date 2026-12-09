@@ -5,13 +5,14 @@ use core_types::{
     SessionOptions, SessionStatus, TunnelRule, TunnelRuntimeStatus, VaultStatus,
 };
 use eframe::egui;
+use eframe::glow::{self, HasContext};
 use net_tools::{
     BuiltinHttpServer, DaemonStatus, GeneratedKeyPair, PortScanResult, X11ServerStatus,
     X11SidecarManager,
 };
 use proto_fdp::{
-    CursorUpdate, DisplayInfo, FdpClientEvent, FdpConnectConfig, FdpInputCmd, FdpSessionHandle,
-    FdpTileRect, FdpTransport, ServerHello, ServerStats,
+    newest_video_only, CursorUpdate, DisplayInfo, FdpClientEvent, FdpConnectConfig, FdpFrame,
+    FdpInputCmd, FdpSessionHandle, FdpTileRect, FdpTransport, ServerHello, ServerStats,
 };
 use proto_legacy::{GfxRectUpdate, SerialSessionHandle, TelnetSessionHandle, VncInputCmd, VncSessionHandle};
 use proto_pty::{discover_local_shells, PtySessionHandle};
@@ -49,6 +50,199 @@ pub struct GraphicalFramebuffer {
     /// Union bounding box `(x0, y0, x1, y1)` of modified pixels since the last GPU upload.
     pub dirty_rect: Option<(usize, usize, usize, usize)>,
     pub texture: Option<egui::TextureHandle>,
+    /// Decoded video frame waiting for its GPU upload.
+    pub pending_video: Option<PendingVideoFrame>,
+    /// Whether the video texture, rather than the tile framebuffer, is what is on screen.
+    pub show_video: bool,
+    pub video: Option<VideoTexture>,
+}
+
+/// A decoded whole frame and its size, together until the upload consumes both.
+pub struct PendingVideoFrame {
+    pub width: u16,
+    pub height: u16,
+    /// Borrowed from the reader's frame pool; dropping it returns the buffer.
+    pub frame: FdpFrame,
+}
+
+/// A GL texture egui can paint but does not manage: frames are uploaded to it straight from the
+/// decoder's buffer.
+///
+/// Routing a whole frame through egui's `ColorImage` costs the UI thread a fresh 31 MiB
+/// allocation, about 8 ms of page faults and conversion at 4K, on top of the upload; this way
+/// only the upload is left.
+pub struct VideoTexture {
+    id: egui::TextureId,
+    native: glow::Texture,
+    /// Allocated size. A frame is uploaded to the top-left corner and sampled with a matching
+    /// UV rect, so a smaller frame fits without reallocating.
+    width: u16,
+    height: u16,
+    pool: Arc<Mutex<Vec<IdleVideoTexture>>>,
+}
+
+#[derive(Clone, Copy)]
+struct IdleVideoTexture {
+    id: egui::TextureId,
+    native: glow::Texture,
+    width: u16,
+    height: u16,
+}
+
+/// Native video textures of closed tabs, kept for the next one. egui_glow only frees a
+/// registered native texture when the application exits, so without this every closed video tab
+/// would keep its texture (33 MiB of GPU memory at 4K) until then.
+#[derive(Clone, Default)]
+pub struct VideoTexturePool(Arc<Mutex<Vec<IdleVideoTexture>>>);
+
+impl VideoTexturePool {
+    /// A texture that holds a `width`×`height` frame: the smallest idle one that fits, or a new
+    /// one made by `register`, which hands it to egui and returns both of its handles.
+    pub fn acquire(
+        &self,
+        width: u16,
+        height: u16,
+        register: &mut dyn FnMut(u16, u16) -> Option<(egui::TextureId, glow::Texture)>,
+    ) -> Option<VideoTexture> {
+        let idle = {
+            let mut idle = self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let best = idle
+                .iter()
+                .enumerate()
+                .filter(|(_, tex)| tex.width >= width && tex.height >= height)
+                .min_by_key(|(_, tex)| u32::from(tex.width) * u32::from(tex.height))
+                .map(|(index, _)| index);
+            // Only the chosen one leaves the pool; the rest stay available for smaller frames.
+            best.map(|index| idle.swap_remove(index))
+        };
+        let (id, native, width, height) = match idle {
+            Some(tex) => (tex.id, tex.native, tex.width, tex.height),
+            None => {
+                let (id, native) = register(width, height)?;
+                (id, native, width, height)
+            }
+        };
+        Some(VideoTexture {
+            id,
+            native,
+            width,
+            height,
+            pool: Arc::clone(&self.0),
+        })
+    }
+}
+
+impl VideoTexture {
+    /// The id to paint the texture under.
+    pub fn id(&self) -> egui::TextureId {
+        self.id
+    }
+
+    /// Whether a `width`×`height` frame fits without reallocating.
+    pub fn fits(&self, width: u16, height: u16) -> bool {
+        width <= self.width && height <= self.height
+    }
+
+    /// Texture coordinates of the `width`×`height` frame in the top-left corner.
+    pub fn uv_rect(&self, width: u16, height: u16) -> egui::Rect {
+        let u = f32::from(width) / f32::from(self.width.max(1));
+        let v = f32::from(height) / f32::from(self.height.max(1));
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(u, v))
+    }
+}
+
+impl Drop for VideoTexture {
+    fn drop(&mut self) {
+        // A poisoned lock only means another thread panicked while recycling; these are still
+        // valid texture handles, so hand them back rather than leak them.
+        self.pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(IdleVideoTexture {
+                id: self.id,
+                native: self.native,
+                width: self.width,
+                height: self.height,
+            });
+    }
+}
+
+/// Create a `width`×`height` RGBA texture laid out like the ones egui_glow makes for
+/// `ColorImage`s: RGBA8 (the renderer treats textures as sRGB-unaware), linear filtering,
+/// no mipmaps, clamped. `None` when the driver refuses it.
+pub fn create_video_texture(
+    gl: &glow::Context,
+    width: u16,
+    height: u16,
+) -> Option<glow::Texture> {
+    // SAFETY: every call targets the texture created two lines above, and the binding that was
+    // in effect is restored before returning.
+    unsafe {
+        let native = gl.create_texture().ok()?;
+        let previous = bound_texture_2d(gl);
+        gl.bind_texture(glow::TEXTURE_2D, Some(native));
+        for (parameter, value) in [
+            (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+            (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+            (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+            (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+        ] {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, value as i32);
+        }
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            i32::from(width),
+            i32::from(height),
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(None),
+        );
+        gl.bind_texture(glow::TEXTURE_2D, previous);
+        Some(native)
+    }
+}
+
+/// The 2D texture bound on the active unit, to restore after an upload.
+fn bound_texture_2d(gl: &glow::Context) -> Option<glow::Texture> {
+    // SAFETY: a plain state query, valid in any context state.
+    let bound = unsafe { gl.get_parameter_i32(glow::TEXTURE_BINDING_2D) };
+    std::num::NonZeroU32::new(u32::try_from(bound).unwrap_or(0)).map(glow::NativeTexture)
+}
+
+/// Upload `pixels`, tightly packed RGBA rows of a `width`×`height` frame, to the top-left corner
+/// of `texture`. The buffer may be reused as soon as this returns.
+pub fn upload_video_texture(
+    gl: &glow::Context,
+    texture: glow::Texture,
+    width: u16,
+    height: u16,
+    pixels: &[u8],
+) {
+    debug_assert_eq!(pixels.len(), usize::from(width) * usize::from(height) * 4);
+    // SAFETY: `texture` is a live 2D texture created by `create_video_texture`, and the binding
+    // that was in effect is restored before returning.
+    unsafe {
+        let previous = bound_texture_2d(gl);
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        gl.tex_sub_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            0,
+            0,
+            i32::from(width),
+            i32::from(height),
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(pixels)),
+        );
+        gl.bind_texture(glow::TEXTURE_2D, previous);
+    }
 }
 
 impl GraphicalFramebuffer {
@@ -70,6 +264,73 @@ impl GraphicalFramebuffer {
             full_dirty: true,
             dirty_rect: None,
             texture: None,
+            pending_video: None,
+            show_video: false,
+            video: None,
+        }
+    }
+
+    /// Adopt a decoded whole frame for the next GPU upload. Its size becomes the desktop size;
+    /// the native video texture survives the change, the tile framebuffer is recreated.
+    pub fn set_video_frame(&mut self, width: u16, height: u16, frame: FdpFrame) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if width != self.width || height != self.height {
+            let mut next = Self::new(width, height);
+            next.video = self.video.take();
+            *self = next;
+        }
+        // Replacing a frame that was never uploaded drops it, which returns its buffer.
+        self.pending_video = Some(PendingVideoFrame {
+            width,
+            height,
+            frame,
+        });
+    }
+
+    /// Upload the pending frame into this tab's native texture. Returns `false` and leaves the
+    /// frame in place when the driver refuses a texture, so `blit_pending_video` can take over.
+    pub fn upload_video(
+        &mut self,
+        gl: &glow::Context,
+        pool: &VideoTexturePool,
+        register: &mut dyn FnMut(u16, u16) -> Option<(egui::TextureId, glow::Texture)>,
+    ) -> bool {
+        let Some(pending) = self.pending_video.as_ref() else {
+            return false;
+        };
+        let (width, height) = (pending.width, pending.height);
+        if pending.frame.pixels.len() != usize::from(width) * usize::from(height) * 4 {
+            // Not a frame of the announced size; there is nothing sensible to show.
+            self.pending_video = None;
+            return true;
+        }
+        if !self.video.as_ref().is_some_and(|tex| tex.fits(width, height)) {
+            // Acquiring first and dropping the old texture second keeps the pool from handing
+            // this tab its own, too-small texture back.
+            match pool.acquire(width, height, register) {
+                Some(texture) => self.video = Some(texture),
+                None => return false,
+            }
+        }
+        let texture = self.video.as_ref().expect("a texture was acquired above");
+        upload_video_texture(gl, texture.native, width, height, &pending.frame.pixels);
+        self.pending_video = None;
+        self.show_video = true;
+        true
+    }
+
+    /// For a renderer without a GL context: copy the pending frame into the tile framebuffer,
+    /// which egui then uploads like any other full update.
+    pub fn blit_pending_video(&mut self) {
+        let Some(pending) = self.pending_video.take() else {
+            return;
+        };
+        if self.rgba.len() == pending.frame.pixels.len() {
+            self.rgba.copy_from_slice(&pending.frame.pixels);
+            self.dirty = true;
+            self.full_dirty = true;
         }
     }
 
@@ -168,6 +429,9 @@ impl GraphicalFramebuffer {
         }
         if !tiles.is_empty() {
             self.dirty = true;
+            // The server sends a full tile frame when it falls back from video to tiles, so
+            // the tile framebuffer is whole again and takes the screen back.
+            self.show_video = false;
         }
     }
 }
@@ -251,6 +515,8 @@ pub struct FdpUiState {
     pub stats_capture_us: u32,
     pub stats_encode_us: u32,
     pub stats_dirty_pct: u8,
+    /// Server-side whole-frame video encoder in use (e.g. `h264_nvenc`); empty in tile mode.
+    pub stats_encoder: String,
     pub cursor_visible: bool,
     pub cursor_pos: (i16, i16),
     pub cursor_hotspot: (u16, u16),
@@ -296,6 +562,50 @@ pub struct RuntimeTab {
     pub editor: Option<EditorTabState>,
 }
 
+/// Tag a client event with the runtime tab it belongs to.
+fn fdp_app_event(runtime_id: Uuid, ev: FdpClientEvent) -> AppEvent {
+    match ev {
+        FdpClientEvent::Connected(hello) => AppEvent::FdpConnected { runtime_id, hello },
+        FdpClientEvent::TileBatch {
+            display_id,
+            desktop_w,
+            desktop_h,
+            tiles,
+        } => AppEvent::FdpTileBatch {
+            runtime_id,
+            display_id,
+            desktop_w,
+            desktop_h,
+            tiles,
+        },
+        FdpClientEvent::VideoFrame {
+            display_id,
+            width,
+            height,
+            frame,
+        } => AppEvent::FdpVideoFrame {
+            runtime_id,
+            display_id,
+            width,
+            height,
+            frame,
+        },
+        FdpClientEvent::Cursor(cursor) => AppEvent::FdpCursor { runtime_id, cursor },
+        FdpClientEvent::Topology(topo) => AppEvent::FdpTopology {
+            runtime_id,
+            displays: topo.displays,
+            active_display_id: topo.active_display_id,
+        },
+        FdpClientEvent::ClipboardText(text) => AppEvent::FdpClipboard { runtime_id, text },
+        FdpClientEvent::Stats(stats) => AppEvent::FdpStats { runtime_id, stats },
+        FdpClientEvent::Notice { fatal, message } => AppEvent::FdpNotice {
+            runtime_id,
+            fatal,
+            message,
+        },
+    }
+}
+
 pub enum AppEvent {
     TerminalBytes {
         runtime_id: Uuid,
@@ -339,7 +649,7 @@ pub enum AppEvent {
         display_id: u32,
         width: u16,
         height: u16,
-        rgba: Vec<u8>,
+        frame: FdpFrame,
     },
     FdpCursor {
         runtime_id: Uuid,
@@ -1268,56 +1578,18 @@ impl SessionManager {
                     let ev_f = ev_tx.clone();
                     let ctx_f = ctx.clone();
                     tokio::spawn(async move {
-                        while let Some(ev) = fdp_rx.recv().await {
-                            let app_ev = match ev {
-                                FdpClientEvent::Connected(hello) => {
-                                    AppEvent::FdpConnected { runtime_id: id, hello }
-                                }
-                                FdpClientEvent::TileBatch {
-                                    display_id,
-                                    desktop_w,
-                                    desktop_h,
-                                    tiles,
-                                } => AppEvent::FdpTileBatch {
-                                    runtime_id: id,
-                                    display_id,
-                                    desktop_w,
-                                    desktop_h,
-                                    tiles,
-                                },
-                                FdpClientEvent::VideoFrame {
-                                    display_id,
-                                    width,
-                                    height,
-                                    rgba,
-                                } => AppEvent::FdpVideoFrame {
-                                    runtime_id: id,
-                                    display_id,
-                                    width,
-                                    height,
-                                    rgba,
-                                },
-                                FdpClientEvent::Cursor(cursor) => {
-                                    AppEvent::FdpCursor { runtime_id: id, cursor }
-                                }
-                                FdpClientEvent::Topology(topo) => AppEvent::FdpTopology {
-                                    runtime_id: id,
-                                    displays: topo.displays,
-                                    active_display_id: topo.active_display_id,
-                                },
-                                FdpClientEvent::ClipboardText(text) => {
-                                    AppEvent::FdpClipboard { runtime_id: id, text }
-                                }
-                                FdpClientEvent::Stats(stats) => {
-                                    AppEvent::FdpStats { runtime_id: id, stats }
-                                }
-                                FdpClientEvent::Notice { fatal, message } => AppEvent::FdpNotice {
-                                    runtime_id: id,
-                                    fatal,
-                                    message,
-                                },
-                            };
-                            let _ = ev_f.send(app_ev);
+                        while let Some(first) = fdp_rx.recv().await {
+                            // Take everything queued so far together. The UI shows one frame per
+                            // pass, so when several have piled up (slow repaint, hidden window)
+                            // forwarding all of them would queue latency for nothing.
+                            let mut batch = vec![first];
+                            while let Ok(next) = fdp_rx.try_recv() {
+                                batch.push(next);
+                            }
+                            for app_ev in newest_video_only(batch).map(|ev| fdp_app_event(id, ev))
+                            {
+                                let _ = ev_f.send(app_ev);
+                            }
                             ctx_f.request_repaint();
                         }
                     });
@@ -1423,6 +1695,7 @@ impl SessionManager {
                         stats_capture_us: 0,
                         stats_encode_us: 0,
                         stats_dirty_pct: 0,
+                        stats_encoder: String::new(),
                         cursor_visible: false,
                         cursor_pos: (0, 0),
                         cursor_hotspot: (0, 0),
@@ -2246,6 +2519,8 @@ pub fn list_credentials_safe(vault: &VaultStore) -> Vec<CredentialMeta> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proto_fdp::FdpFramePool;
+    use std::num::NonZeroU32;
 
     #[test]
     fn quick_connect_parses_ssh_rdp_and_ferrumdesk() {
@@ -2279,5 +2554,542 @@ mod tests {
         assert_eq!(fdp_fallback.protocol, ProtocolKind::FerrumDesk);
         assert_eq!(fdp_fallback.port, 22);
         assert_eq!(fdp_fallback.options.fdp_transport, "ssh_stdio");
+    }
+
+    fn pooled_frame(pixels: &[u8]) -> FdpFrame {
+        Arc::new(FdpFramePool::default()).frame(pixels.to_vec())
+    }
+
+    /// A tab's first video texture: `id` is what egui paints it under, `native` the GL handle.
+    fn fake_texture(id: u32) -> (egui::TextureId, glow::Texture) {
+        (
+            egui::TextureId::User(u64::from(id)),
+            glow::NativeTexture(NonZeroU32::new(id).unwrap()),
+        )
+    }
+
+    #[test]
+    fn a_video_frame_sets_the_desktop_size_and_keeps_the_texture() {
+        let mut gfx = GraphicalFramebuffer::new(1920, 1080);
+        gfx.video = Some(
+            VideoTexturePool::default()
+                .acquire(1920, 1080, &mut |_, _| Some(fake_texture(1)))
+                .unwrap(),
+        );
+
+        gfx.set_video_frame(2560, 1440, pooled_frame(&[1; 2560 * 1440 * 4]));
+        assert_eq!((gfx.width, gfx.height), (2560, 1440), "the frame is the desktop");
+        assert_eq!(gfx.rgba.len(), 2560 * 1440 * 4, "tile framebuffer follows");
+        assert_eq!(gfx.video.as_ref().map(VideoTexture::id), Some(fake_texture(1).0));
+
+        // A frame of the same size replaces one that has not been uploaded yet.
+        gfx.set_video_frame(2560, 1440, pooled_frame(&[2; 2560 * 1440 * 4]));
+        assert_eq!(gfx.pending_video.as_ref().unwrap().frame.pixels[0], 2);
+        assert!(!gfx.show_video, "nothing is on screen before the upload");
+
+        // A sizeless frame cannot be shown and is discarded.
+        gfx.set_video_frame(0, 0, pooled_frame(&[]));
+        assert_eq!(gfx.pending_video.as_ref().unwrap().frame.pixels[0], 2);
+    }
+
+    #[test]
+    fn tiles_take_the_screen_back_from_video() {
+        let mut gfx = GraphicalFramebuffer::new(64, 64);
+        gfx.show_video = true;
+        let tile = FdpTileRect {
+            display_id: 0,
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 32,
+            desktop_w: 64,
+            desktop_h: 64,
+            rgba: vec![255; 32 * 32 * 4],
+        };
+        gfx.apply_fdp_tiles(64, 64, &[tile]);
+        assert!(!gfx.show_video);
+        assert!(gfx.dirty);
+    }
+
+    #[test]
+    fn without_gl_a_video_frame_goes_through_the_tile_framebuffer() {
+        let mut gfx = GraphicalFramebuffer::new(64, 64);
+        let pixels: Vec<u8> = (0..64 * 64 * 4).map(|i| i as u8).collect();
+        gfx.set_video_frame(64, 64, pooled_frame(&pixels));
+        gfx.blit_pending_video();
+        assert!(gfx.pending_video.is_none());
+        assert_eq!(gfx.rgba, pixels);
+        assert!(gfx.dirty && gfx.full_dirty);
+        assert!(!gfx.show_video);
+
+        // One whose size was never adopted would not fit and is dropped instead of panicking.
+        gfx.set_video_frame(64, 64, pooled_frame(&[9; 16]));
+        gfx.blit_pending_video();
+        assert!(gfx.pending_video.is_none());
+        assert_eq!(gfx.rgba, pixels);
+    }
+
+    #[test]
+    fn closed_video_textures_are_reused_by_the_next_tab() {
+        let pool = VideoTexturePool::default();
+        let registered = std::cell::RefCell::new(Vec::new());
+        let mut register = |width: u16, height: u16| {
+            registered.borrow_mut().push((width, height));
+            Some(fake_texture(u32::try_from(registered.borrow().len()).unwrap()))
+        };
+
+        let first = pool.acquire(1920, 1080, &mut register).unwrap();
+        // Two tabs at once each need their own texture.
+        let second = pool.acquire(3840, 2160, &mut register).unwrap();
+        assert_eq!(*registered.borrow(), [(1920, 1080), (3840, 2160)]);
+
+        // After the 1080p tab closes, a 4K tab cannot use its texture and gets a new one, but
+        // the idle 1080p texture must stay available: it is not discarded with the request.
+        drop(first);
+        let third = pool.acquire(3840, 2160, &mut register).unwrap();
+        assert_eq!(registered.borrow().len(), 3);
+
+        // The smallest idle texture that fits wins, so a 1080p tab is not handed a 4K one while
+        // an idle 1080p one exists.
+        drop(second);
+        let fourth = pool.acquire(1920, 1080, &mut register).unwrap();
+        assert_eq!(fourth.id(), fake_texture(1).0);
+        assert_eq!(registered.borrow().len(), 3, "no texture was created");
+
+        // With nothing of its own size left, the next 1080p tab takes the idle 4K texture.
+        drop(third);
+        let fifth = pool.acquire(1920, 1080, &mut register).unwrap();
+        assert!(fifth.fits(3840, 2160));
+        assert_eq!(registered.borrow().len(), 3);
+
+        // A driver that refuses a texture is reported as `None`, never as a made-up handle, and
+        // such a request leaves the idle ones in place.
+        drop(fourth);
+        assert!(pool.acquire(7680, 4320, &mut |_width, _height| None).is_none());
+        let sixth = pool.acquire(1920, 1080, &mut register).unwrap();
+        assert_eq!(sixth.id(), fake_texture(1).0);
+        assert_eq!(registered.borrow().len(), 3);
+    }
+
+    #[test]
+    fn a_smaller_frame_is_sampled_from_the_top_left_of_its_texture() {
+        let texture = VideoTexturePool::default()
+            .acquire(200, 100, &mut |_, _| Some(fake_texture(1)))
+            .unwrap();
+        let uv = texture.uv_rect(200, 100);
+        assert_eq!((uv.min.x, uv.min.y, uv.max.x, uv.max.y), (0.0, 0.0, 1.0, 1.0));
+
+        let uv = texture.uv_rect(100, 50);
+        assert_eq!((uv.min.x, uv.min.y, uv.max.x, uv.max.y), (0.0, 0.0, 0.5, 0.5));
+    }
+}
+
+/// Exercises the real GL calls on this machine's driver. It needs a window and a context, so it
+/// is left out of the default run: `cargo test -p ferrumterm-app gl_upload -- --ignored`.
+#[cfg(all(test, windows))]
+mod gl_upload_tests {
+    use super::*;
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct WndClassEx {
+        size: u32,
+        style: u32,
+        wnd_proc: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize,
+        class_extra: i32,
+        window_extra: i32,
+        instance: *mut c_void,
+        icon: *mut c_void,
+        cursor: *mut c_void,
+        background: *mut c_void,
+        menu_name: *const u8,
+        class_name: *const u8,
+        icon_small: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct PixelFormatDescriptor {
+        size: u16,
+        version: u16,
+        flags: u32,
+        pixel_type: u8,
+        color_bits: u8,
+        red_bits: u8,
+        red_shift: u8,
+        green_bits: u8,
+        green_shift: u8,
+        blue_bits: u8,
+        blue_shift: u8,
+        alpha_bits: u8,
+        alpha_shift: u8,
+        accum_bits: u8,
+        accum_red: u8,
+        accum_green: u8,
+        accum_blue: u8,
+        accum_alpha: u8,
+        depth_bits: u8,
+        stencil_bits: u8,
+        aux_buffers: u8,
+        layer_type: u8,
+        reserved: u8,
+        layer_mask: u32,
+        visible_mask: u32,
+        damage_mask: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleA(name: *const u8) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+        fn GetLastError() -> u32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassExA(class: *const WndClassEx) -> u16;
+        fn CreateWindowExA(
+            ex_style: u32,
+            class: *const u8,
+            name: *const u8,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: *mut c_void,
+            menu: *mut c_void,
+            instance: *mut c_void,
+            param: *mut c_void,
+        ) -> *mut c_void;
+        fn DefWindowProcA(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn DestroyWindow(hwnd: *mut c_void) -> i32;
+        fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+        fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn ChoosePixelFormat(hdc: *mut c_void, descriptor: *const PixelFormatDescriptor) -> i32;
+        fn SetPixelFormat(
+            hdc: *mut c_void,
+            format: i32,
+            descriptor: *const PixelFormatDescriptor,
+        ) -> i32;
+    }
+
+    #[link(name = "opengl32")]
+    extern "system" {
+        fn wglCreateContext(hdc: *mut c_void) -> *mut c_void;
+        fn wglMakeCurrent(hdc: *mut c_void, context: *mut c_void) -> i32;
+        fn wglDeleteContext(context: *mut c_void) -> i32;
+        fn wglGetProcAddress(name: *const u8) -> *mut c_void;
+    }
+
+    unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize {
+        DefWindowProcA(hwnd, msg, wparam, lparam)
+    }
+
+    /// A current OpenGL context over a hidden window. Every texture call the app makes exists
+    /// since OpenGL 1.1, so a plain WGL context is enough to run them for real.
+    struct LegacyGl {
+        context: glow::Context,
+        hwnd: *mut c_void,
+        hdc: *mut c_void,
+        hglrc: *mut c_void,
+    }
+
+    impl LegacyGl {
+        fn new() -> Self {
+            // SAFETY: a standard window / pixel format / context sequence; every handle is
+            // checked, and what was created is released in `Drop`.
+            unsafe {
+                const CLASS: &[u8] = b"ferrumterm_gl_upload_test\0";
+                let instance = GetModuleHandleA(c"kernel32.dll".as_ptr() as *const u8);
+                let class = WndClassEx {
+                    size: u32::try_from(std::mem::size_of::<WndClassEx>()).unwrap(),
+                    style: 0,
+                    wnd_proc,
+                    class_extra: 0,
+                    window_extra: 0,
+                    instance,
+                    icon: std::ptr::null_mut(),
+                    cursor: std::ptr::null_mut(),
+                    background: std::ptr::null_mut(),
+                    menu_name: std::ptr::null(),
+                    class_name: CLASS.as_ptr(),
+                    icon_small: std::ptr::null_mut(),
+                };
+                // Window classes are per process, so a second context in the same test run finds
+                // the class already there.
+                if RegisterClassExA(&class) == 0 {
+                    assert_eq!(GetLastError(), 1410, "RegisterClassExA failed");
+                }
+                // No WS_VISIBLE: the window never shows up.
+                let hwnd = CreateWindowExA(
+                    0,
+                    CLASS.as_ptr(),
+                    CLASS.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    64,
+                    64,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    instance,
+                    std::ptr::null_mut(),
+                );
+                assert!(!hwnd.is_null(), "CreateWindowExA failed");
+                let hdc = GetDC(hwnd);
+                assert!(!hdc.is_null(), "GetDC failed");
+                // PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, RGBA.
+                let descriptor = PixelFormatDescriptor {
+                    size: u16::try_from(std::mem::size_of::<PixelFormatDescriptor>()).unwrap(),
+                    version: 1,
+                    flags: 0x4 | 0x20 | 0x1,
+                    pixel_type: 0,
+                    color_bits: 24,
+                    red_bits: 0,
+                    red_shift: 0,
+                    green_bits: 0,
+                    green_shift: 0,
+                    blue_bits: 0,
+                    blue_shift: 0,
+                    alpha_bits: 0,
+                    alpha_shift: 0,
+                    accum_bits: 0,
+                    accum_red: 0,
+                    accum_green: 0,
+                    accum_blue: 0,
+                    accum_alpha: 0,
+                    depth_bits: 24,
+                    stencil_bits: 0,
+                    aux_buffers: 0,
+                    layer_type: 0,
+                    reserved: 0,
+                    layer_mask: 0,
+                    visible_mask: 0,
+                    damage_mask: 0,
+                };
+                let format = ChoosePixelFormat(hdc, &descriptor);
+                assert_ne!(format, 0, "ChoosePixelFormat failed");
+                assert_ne!(SetPixelFormat(hdc, format, &descriptor), 0, "SetPixelFormat failed");
+                let hglrc = wglCreateContext(hdc);
+                assert!(!hglrc.is_null(), "wglCreateContext failed");
+                assert_ne!(wglMakeCurrent(hdc, hglrc), 0, "wglMakeCurrent failed");
+
+                let opengl32 = GetModuleHandleA(c"opengl32.dll".as_ptr() as *const u8);
+                let context = glow::Context::from_loader_function(|name: &str| {
+                    let name = name.as_ptr() as *const u8;
+                    let ptr = wglGetProcAddress(name);
+                    // Drivers answer 0, 1, 2 or -1 for what they do not export; the 1.1 entry
+                    // points live in opengl32.dll itself.
+                    (match ptr as usize {
+                        0 | 1 | 2 | usize::MAX => GetProcAddress(opengl32, name),
+                        _ => ptr,
+                    }) as *const c_void
+                });
+                Self {
+                    context,
+                    hwnd,
+                    hdc,
+                    hglrc,
+                }
+            }
+        }
+    }
+
+    impl Drop for LegacyGl {
+        fn drop(&mut self) {
+            // SAFETY: reversing the construction order on the handles this struct owns.
+            unsafe {
+                wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
+                wglDeleteContext(self.hglrc);
+                ReleaseDC(self.hwnd, self.hdc);
+                DestroyWindow(self.hwnd);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "opens a hidden window and an OpenGL context; run with --ignored"]
+    fn uploaded_video_frames_reach_the_driver_unchanged() {
+        let gl = LegacyGl::new();
+        let gl = &gl.context;
+        // 257 pixels wide: a row is 1028 bytes, a multiple of four only because of RGBA.
+        let (width, height) = (257u16, 131u16);
+        let frame: Vec<u8> = (0..usize::from(width) * usize::from(height) * 4)
+            .map(|i| (i * 7 + i / 5) as u8)
+            .collect();
+
+        let texture =
+            create_video_texture(gl, width, height).expect("the driver created the texture");
+        upload_video_texture(gl, texture, width, height, &frame);
+
+        // SAFETY: the context is current and `texture` was created by the code under test.
+        unsafe {
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+            // The upload restores the binding it found (none here), so bind before querying.
+            assert_eq!(gl.get_parameter_i32(glow::TEXTURE_BINDING_2D), 0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            assert_eq!(
+                gl.get_tex_level_parameter_i32(glow::TEXTURE_2D, 0, glow::TEXTURE_WIDTH),
+                i32::from(width)
+            );
+            assert_eq!(
+                gl.get_tex_level_parameter_i32(glow::TEXTURE_2D, 0, glow::TEXTURE_HEIGHT),
+                i32::from(height)
+            );
+            assert_eq!(
+                gl.get_tex_level_parameter_i32(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::TEXTURE_INTERNAL_FORMAT
+                ),
+                glow::RGBA8 as i32,
+                "the texture must be laid out like egui_glow's own color textures"
+            );
+            let mut read = vec![0u8; frame.len()];
+            gl.get_tex_image(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut read)),
+            );
+            assert_eq!(
+                read, frame,
+                "the driver stored different texels than were uploaded"
+            );
+
+            // An upload must leave whatever egui had bound the way it found it.
+            let bystander = create_video_texture(gl, 4, 4).unwrap();
+            gl.bind_texture(glow::TEXTURE_2D, Some(bystander));
+            upload_video_texture(gl, texture, width, height, &frame);
+            assert_eq!(
+                gl.get_parameter_i32(glow::TEXTURE_BINDING_2D),
+                bystander.0.get() as i32
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.delete_texture(texture);
+            gl.delete_texture(bystander);
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+        }
+    }
+
+    /// Everything between a live `ferrumd --video h264` and the screen except egui's paint call:
+    /// real H.264 stream over TCP -> reader task decoding into pooled buffers ->
+    /// `GraphicalFramebuffer::upload_video` -> GL texture -> readback from the GPU.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "needs a running ferrumd --video h264; FERRUMTERM_LIVE_FDP=127.0.0.1:14979 cargo test ... --ignored"]
+    async fn live_video_frames_reach_the_texture_through_the_reader() {
+        let Ok(addr) = std::env::var("FERRUMTERM_LIVE_FDP") else {
+            return;
+        };
+        let (host, port) = addr.rsplit_once(':').expect("FERRUMTERM_LIVE_FDP must be host:port");
+        let (event_tx, mut events) = tokio::sync::mpsc::channel::<FdpClientEvent>(64);
+        let _session = FdpSessionHandle::connect(
+            FdpConnectConfig {
+                client_name: "ferrumterm-live-test".into(),
+                transport: FdpTransport::Tcp {
+                    host: host.into(),
+                    port: port.parse().expect("a port number"),
+                    auth_token: None,
+                    proxy_type: core_types::ProxyType::None,
+                    proxy_host: None,
+                    proxy_port: 0,
+                    proxy_username: None,
+                    proxy_password: None,
+                },
+                preferred_fps: 30,
+                preferred_quality: 90,
+                initial_width: 0,
+                initial_height: 0,
+            },
+            event_tx,
+            Box::new(|_err| {}),
+        )
+        .await
+        .expect("connect to the live server");
+
+        let gl = LegacyGl::new();
+        let gl = &gl.context;
+        let pool = VideoTexturePool::default();
+        let mut gfx = GraphicalFramebuffer::new(16, 16);
+        let mut uploaded = 0usize;
+        let mut last: Option<(u16, u16, Vec<u8>)> = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while uploaded < 30 && std::time::Instant::now() < deadline {
+            let next = tokio::time::timeout(std::time::Duration::from_millis(3000), events.recv())
+                .await
+                .expect("the stream stalled");
+            let FdpClientEvent::VideoFrame {
+                width,
+                height,
+                frame,
+                ..
+            } = next.expect("the stream ended")
+            else {
+                continue;
+            };
+            gfx.set_video_frame(width, height, frame);
+            last = Some((
+                width,
+                height,
+                gfx.pending_video
+                    .as_ref()
+                    .expect("just adopted")
+                    .frame
+                    .pixels
+                    .clone(),
+            ));
+            assert!(gfx.upload_video(gl, &pool, &mut |w, h| {
+                let native = create_video_texture(gl, w, h)?;
+                Some((egui::TextureId::User(u64::from(native.0.get())), native))
+            }));
+            assert!(gfx.show_video && gfx.pending_video.is_none());
+            uploaded += 1;
+        }
+        assert!(uploaded >= 5, "only {uploaded} frames arrived");
+        let (width, height, pixels) = last.expect("frames were uploaded");
+
+        // SAFETY: the context is current and the texture is the one `upload_video` filled.
+        let read = unsafe {
+            let texture = gfx.video.as_ref().expect("uploaded").native;
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            let mut read = vec![0u8; pixels.len()];
+            gl.get_tex_image(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut read)),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            read
+        };
+        assert_eq!(read, pixels, "the GPU holds a different picture than was decoded");
+        if let Ok(dump) = std::env::var("FERRUMTERM_LIVE_DUMP") {
+            std::fs::write(&dump, &read).expect("write the decoded frame");
+            println!("wrote {width}x{height} RGBA frame to {dump}");
+        }
+
+        // The desktop behind the test server is a dark terminal, a red window and black around.
+        let at = |x: usize, y: usize| {
+            let o = (y * usize::from(width) + x) * 4;
+            [read[o], read[o + 1], read[o + 2]]
+        };
+        assert_eq!((width, height), (1280, 720));
+        assert!(at(1100, 200).iter().all(|c| *c < 24), "empty desktop must be black");
+        let reds = (0..usize::from(height) * usize::from(width))
+            .filter(|&i| read[i * 4] > 100 && read[i * 4 + 1] < 60 && read[i * 4 + 2] < 60)
+            .count();
+        // The mover window is about 265×115 pixels and drifts across the lower right.
+        assert!(reds > 15_000, "the red window is missing from the picture ({reds} px)");
+        let text_whites = (0..usize::from(height) * usize::from(width) / 4)
+            .filter(|&i| read[i * 16] > 180 && read[i * 16 + 1] > 180)
+            .count();
+        assert!(text_whites > 500, "the terminal text is missing ({text_whites} px)");
+
     }
 }

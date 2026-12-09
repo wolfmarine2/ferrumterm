@@ -44,8 +44,80 @@ pub struct FdpTileRect {
     pub rgba: Vec<u8>,
 }
 
+/// Buffers for decoded whole frames, recycled between the reader task and the UI thread.
+///
+/// A frame is decoded straight into one of these and handed to the UI thread, which gives it
+/// back by dropping the [`FdpFrame`]. On the Windows host, faulting in a fresh 4K buffer costs
+/// more (6.3 ms) than copying 31 MiB into a resident one (2.0 ms), so recycling beats both.
+#[derive(Debug, Default)]
+pub struct FdpFramePool {
+    spare: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+impl FdpFramePool {
+    /// One buffer being decoded, one on its way to the UI, one being uploaded, one in between.
+    const MAX_SPARE: usize = 4;
+
+    /// Wrap `pixels` as a frame of this pool, so that it is recycled when dropped.
+    pub fn frame(self: &Arc<Self>, pixels: Vec<u8>) -> FdpFrame {
+        FdpFrame {
+            pixels,
+            pool: Arc::clone(self),
+        }
+    }
+
+    fn take(self: &Arc<Self>) -> FdpFrame {
+        let pixels = self
+            .spare
+            .lock()
+            .ok()
+            .and_then(|mut spare| spare.pop())
+            .unwrap_or_default();
+        self.frame(pixels)
+    }
+}
+
+/// One decoded RGBA frame borrowed from its session's [`FdpFramePool`]; dropping it returns it.
+#[derive(Debug)]
+pub struct FdpFrame {
+    pub pixels: Vec<u8>,
+    pool: Arc<FdpFramePool>,
+}
+
+impl Drop for FdpFrame {
+    fn drop(&mut self) {
+        // A poisoned lock means another thread panicked while recycling. Leaking this one
+        // buffer is better than spreading that panic into whatever drops the frame.
+        if let Ok(mut spare) = self.pool.spare.lock() {
+            if spare.len() < FdpFramePool::MAX_SPARE {
+                spare.push(std::mem::take(&mut self.pixels));
+            }
+        }
+    }
+}
+
+/// Keep only the newest video frame of `batch`, dropping the older ones.
+///
+/// The UI can show a single frame per pass, so when frames have queued up behind one another
+/// (slow repaint, hidden window, a stream faster than the display) forwarding all of them adds
+/// latency without adding anything to look at. Dropped frames return their buffers to the pool.
+/// Every other event is passed through unchanged, in order.
+pub fn newest_video_only(batch: Vec<FdpClientEvent>) -> impl Iterator<Item = FdpClientEvent> {
+    let newest = batch
+        .iter()
+        .rposition(|ev| matches!(ev, FdpClientEvent::VideoFrame { .. }))
+        .unwrap_or(usize::MAX);
+    batch
+        .into_iter()
+        .enumerate()
+        .filter_map(move |(index, ev)| match ev {
+            FdpClientEvent::VideoFrame { .. } if index != newest => None,
+            ev => Some(ev),
+        })
+}
+
 /// High-level events emitted by an active `FdpSessionHandle` to the UI thread.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum FdpClientEvent {
     Connected(ServerHello),
     TileBatch {
@@ -54,12 +126,13 @@ pub enum FdpClientEvent {
         desktop_h: u16,
         tiles: Vec<FdpTileRect>,
     },
-    /// Decoded H.264 whole-frame RGBA, ready for full texture upload.
+    /// Decoded H.264 whole frame, ready for the GPU. `frame` belongs to the session's frame
+    /// pool and goes back to it as soon as it is dropped.
     VideoFrame {
         display_id: u32,
         width: u16,
         height: u16,
-        rgba: Vec<u8>,
+        frame: FdpFrame,
     },
     Cursor(CursorUpdate),
     Topology(DisplayTopology),
@@ -494,6 +567,7 @@ impl FdpSessionHandle {
         let reader_task = tokio::spawn(async move {
             let mut close_err: Option<String> = None;
             let mut h264_decoder = H264Decoder::new();
+            let frame_pool = Arc::new(FdpFramePool::default());
 
             loop {
                 match read_message(&mut reader).await {
@@ -558,8 +632,10 @@ impl FdpSessionHandle {
                     }
                     Ok(FdpMessage::VideoFrame(vf)) => {
                         let t0 = Instant::now();
-                        match h264_decoder.decode(&vf.data) {
-                            Ok(Some((w, h, rgba))) => {
+                        // Decode into a pooled buffer that travels to the UI thread as is.
+                        let mut frame = frame_pool.take();
+                        match h264_decoder.decode_into(&vf.data, &mut frame.pixels) {
+                            Ok(Some((w, h))) => {
                                 let decode_us =
                                     t0.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
                                 let _ = reader_wire_tx
@@ -573,7 +649,7 @@ impl FdpSessionHandle {
                                         display_id: vf.display_id,
                                         width: w,
                                         height: h,
-                                        rgba: rgba.to_vec(),
+                                        frame,
                                     })
                                     .await
                                     .is_err()
@@ -1131,5 +1207,48 @@ mod tests {
             false,
         );
         assert!(capped_cmd.contains(&format!("--fps {FDP_MAX_FPS}")));
+    }
+
+    #[test]
+    fn only_the_newest_video_frame_is_forwarded_and_older_buffers_return_to_the_pool() {
+        let pool = Arc::new(FdpFramePool::default());
+        let video = |len: usize| FdpClientEvent::VideoFrame {
+            display_id: 0,
+            width: 640,
+            height: 360,
+            frame: FdpFrame {
+                pixels: vec![7u8; len],
+                pool: Arc::clone(&pool),
+            },
+        };
+        let notice = |message: &str| FdpClientEvent::Notice {
+            fatal: false,
+            message: message.into(),
+        };
+        let batch = vec![
+            video(1000),
+            notice("a"),
+            video(2000),
+            video(3000),
+            notice("b"),
+        ];
+
+        let kept: Vec<FdpClientEvent> = newest_video_only(batch).collect();
+        assert_eq!(kept.len(), 3, "two older frames must be dropped");
+        assert!(matches!(&kept[0], FdpClientEvent::Notice { message, .. } if message == "a"));
+        match &kept[1] {
+            FdpClientEvent::VideoFrame { frame, .. } => {
+                assert_eq!(frame.pixels.len(), 3000, "the newest frame must survive");
+            }
+            other => panic!("expected a video frame, got {other:?}"),
+        }
+        assert!(matches!(&kept[2], FdpClientEvent::Notice { message, .. } if message == "b"));
+
+        // Dropping a frame is what recycles its buffer, so the reader never allocates again.
+        let lengths: Vec<usize> = [pool.take(), pool.take(), pool.take()]
+            .iter()
+            .map(|frame| frame.pixels.len())
+            .collect();
+        assert_eq!(lengths, [2000, 1000, 0], "dropped buffers come back, then fresh ones");
     }
 }

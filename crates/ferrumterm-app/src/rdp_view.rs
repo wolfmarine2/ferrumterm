@@ -414,13 +414,19 @@ pub fn render_graphical_pane(
                                     }
                                     parts.push(format!("{}×{}", rdp.desktop_w, rdp.desktop_h));
                                     if fdp.stats_fps_x10 > 0 || fdp.stats_kbps > 0 {
+                                        // Tile mode reports how much of the screen changed; video
+                                        // mode reports which encoder is producing the stream.
+                                        let tail = if fdp.stats_encoder.is_empty() {
+                                            format!("脏{}%", fdp.stats_dirty_pct)
+                                        } else {
+                                            video_encoder_badge(&fdp.stats_encoder)
+                                        };
                                         parts.push(format!(
-                                            "{:.1} FPS · {} kbps · 抓{:.1}ms 编{:.1}ms · 脏{}%",
+                                            "{:.1} FPS · {} kbps · 抓{:.1}ms 编{:.1}ms · {tail}",
                                             f32::from(fdp.stats_fps_x10) / 10.0,
                                             fdp.stats_kbps,
                                             f64::from(fdp.stats_capture_us) / 1000.0,
                                             f64::from(fdp.stats_encode_us) / 1000.0,
-                                            fdp.stats_dirty_pct,
                                         ));
                                     }
                                     ui.label(
@@ -869,6 +875,9 @@ pub fn render_graphical_pane(
         return action;
     };
 
+    // Left behind only when the renderer has no GL context for a native upload.
+    gfx.blit_pending_video();
+
     if gfx.dirty || gfx.texture.is_none() {
         let fb_w = gfx.width as usize;
         let fb_h = gfx.height as usize;
@@ -967,13 +976,21 @@ pub fn render_graphical_pane(
     let draw_size = Vec2::new(src_w * draw_scale, src_h * draw_scale);
     let img_rect = egui::Rect::from_center_size(outer_rect.center(), draw_size);
 
-    if let Some(ref tex) = gfx.texture {
-        ui.painter().image(
-            tex.id(),
-            img_rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
+    // Video frames live in their own native texture, tiles in egui's; whichever produced the
+    // last frame is the one on screen.
+    let full_uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    let (texture_id, uv) = match gfx.video.as_ref().filter(|_| gfx.show_video) {
+        Some(video) => (
+            Some(video.id()),
+            video.uv_rect(gfx.width.max(1), gfx.height.max(1)),
+        ),
+        None => (
+            gfx.texture.as_ref().map(|tex| tex.id()),
+            full_uv,
+        ),
+    };
+    if let Some(texture_id) = texture_id {
+        ui.painter().image(texture_id, img_rect, uv, Color32::WHITE);
     }
 
     // FerrumDesk remote hardware cursor sprite overlay
@@ -1413,6 +1430,18 @@ pub fn render_graphical_pane(
     }
 
     action
+}
+
+/// Status-bar label for the server's whole-frame video encoder, so it is obvious at a glance
+/// whether a session is on GPU encoding or on a CPU fallback.
+fn video_encoder_badge(name: &str) -> String {
+    match name {
+        "h264_nvenc" => "NVENC 硬件编码".to_string(),
+        "h264_vaapi" => "VA-API 硬件编码".to_string(),
+        "libx264" => "x264 软件编码".to_string(),
+        "openh264" => "OpenH264 软件编码".to_string(),
+        other => other.to_string(),
+    }
 }
 
 fn trigger_native_fit(tab_id: Uuid, rdp: &mut crate::session_mgr::RdpUiState, mgr: &SessionManager) {

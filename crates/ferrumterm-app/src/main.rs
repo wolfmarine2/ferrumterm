@@ -86,6 +86,8 @@ struct FerrumTermApp {
     toasts: Vec<ToastMsg>,
     is_fullscreen: bool,
     last_central_phys: (i32, i32, i32, i32),
+    /// Native GL textures of closed video tabs, handed to the next one that needs them.
+    video_textures: session_mgr::VideoTexturePool,
 }
 
 impl FerrumTermApp {
@@ -138,6 +140,48 @@ impl FerrumTermApp {
             toasts: Vec::new(),
             is_fullscreen: false,
             last_central_phys: (340, 96, 1200, 760),
+            video_textures: session_mgr::VideoTexturePool::default(),
+        }
+    }
+
+    /// Upload every decoded FerrumDesk video frame that arrived since the last pass straight
+    /// from the reader's buffer into its tab's native GL texture.
+    ///
+    /// The frames were already decoded into pooled buffers on the reader thread; going through
+    /// egui's `ColorImage` instead would cost the UI thread a 2 ms copy plus about 8 ms for a
+    /// fresh 31 MiB allocation, page faults and conversion on every 4K frame.
+    fn upload_video_frames(&mut self, frame: &mut eframe::Frame) {
+        // Only tabs that are on screen get GPU time; a hidden tab keeps its newest frame until
+        // it is shown again.
+        let pending: Vec<Uuid> = self
+            .panes
+            .iter()
+            .flatten()
+            .filter(|id| {
+                self.tabs.get(id).is_some_and(|tab| {
+                    tab.gfx
+                        .as_ref()
+                        .is_some_and(|gfx| gfx.pending_video.is_some())
+                })
+            })
+            .copied()
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        // Without a GL context the frames stay pending and are blitted into the tile framebuffer.
+        let Some(gl) = frame.gl().cloned() else {
+            return;
+        };
+        let pool = self.video_textures.clone();
+        for id in pending {
+            let Some(gfx) = self.tabs.get_mut(&id).and_then(|tab| tab.gfx.as_mut()) else {
+                continue;
+            };
+            gfx.upload_video(&gl, &pool, &mut |width, height| {
+                let native = session_mgr::create_video_texture(&gl, width, height)?;
+                Some((frame.register_native_glow_texture(native), native))
+            });
         }
     }
 
@@ -458,16 +502,13 @@ impl FerrumTermApp {
                     display_id,
                     width,
                     height,
-                    rgba,
+                    frame,
                 } => {
                     if let Some(tab) = self.tabs.get_mut(&runtime_id) {
                         if let Some(gfx) = tab.gfx.as_mut() {
-                            if width != gfx.width || height != gfx.height {
-                                *gfx = session_mgr::GraphicalFramebuffer::new(width, height);
-                            }
-                            gfx.rgba.copy_from_slice(&rgba);
-                            gfx.dirty = true;
-                            gfx.full_dirty = true;
+                            // Kept for the GPU upload in `upload_video_frames`. A frame that has
+                            // not been uploaded yet is replaced, which returns its buffer.
+                            gfx.set_video_frame(width, height, frame);
                         }
                         if width > 0 && height > 0 {
                             if let Some(rdp) = tab.rdp.as_mut() {
@@ -536,6 +577,7 @@ impl FerrumTermApp {
                             fdp.stats_capture_us = stats.capture_us;
                             fdp.stats_encode_us = stats.encode_us;
                             fdp.stats_dirty_pct = stats.dirty_tile_ratio_pct;
+                            fdp.stats_encoder = stats.encoder_name;
                             if !stats.backend_name.is_empty() {
                                 fdp.backend_name = stats.backend_name;
                             }
@@ -1560,7 +1602,7 @@ impl FerrumTermApp {
 }
 
 impl eframe::App for FerrumTermApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
         // F11 global fullscreen shortcut (never hijack when native RDP has keyboard focus!)
@@ -1575,6 +1617,8 @@ impl eframe::App for FerrumTermApp {
 
         // 1. Drain async backend events (PTY/SSH/RDP/VNC/SFTP/Monitor/Tunnels)
         self.drain_events();
+        // Decoded FerrumDesk frames go to the GPU before the UI pass that paints them.
+        self.upload_video_frames(frame);
 
         // 2. Top Ribbon Bar (auto-hidden in Fullscreen mode for 100% edge-to-edge workspace!)
         if !self.is_fullscreen {
