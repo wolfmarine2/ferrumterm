@@ -2,6 +2,11 @@
 
 All notable changes to **FerrumTerm** are documented in this file.
 
+## [0.1.11] - 2026-12-09
+
+### Added
+- **FDP 状态栏性能诊断**：状态栏 FPS 旁新增服务端实时指标——`抓X.Xms 编X.Xms · 脏N%`（平均抓取耗时、编码耗时、脏瓦片占比），无需 SSH 登录即可判断帧率瓶颈在抓取、编码还是内容本身静止。
+
 ## [0.1.10] - 2026-12-09
 
 ### Improved

@@ -415,9 +415,12 @@ pub fn render_graphical_pane(
                                     parts.push(format!("{}×{}", rdp.desktop_w, rdp.desktop_h));
                                     if fdp.stats_fps_x10 > 0 || fdp.stats_kbps > 0 {
                                         parts.push(format!(
-                                            "{:.1} FPS · {} kbps",
+                                            "{:.1} FPS · {} kbps · 抓{:.1}ms 编{:.1}ms · 脏{}%",
                                             f32::from(fdp.stats_fps_x10) / 10.0,
-                                            fdp.stats_kbps
+                                            fdp.stats_kbps,
+                                            f64::from(fdp.stats_capture_us) / 1000.0,
+                                            f64::from(fdp.stats_encode_us) / 1000.0,
+                                            fdp.stats_dirty_pct,
                                         ));
                                     }
                                     ui.label(

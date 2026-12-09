@@ -533,6 +533,9 @@ impl FerrumTermApp {
                         if let Some(fdp) = tab.fdp.as_mut() {
                             fdp.stats_fps_x10 = stats.fps_x10;
                             fdp.stats_kbps = stats.kbps;
+                            fdp.stats_capture_us = stats.capture_us;
+                            fdp.stats_encode_us = stats.encode_us;
+                            fdp.stats_dirty_pct = stats.dirty_tile_ratio_pct;
                             if !stats.backend_name.is_empty() {
                                 fdp.backend_name = stats.backend_name;
                             }
