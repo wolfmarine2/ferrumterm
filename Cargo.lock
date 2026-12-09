@@ -176,7 +176,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
  "x11rb",
 ]
 
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "core-types"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "serde",
  "serde_json",
@@ -1546,7 +1546,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1599,8 +1599,8 @@ dependencies = [
 
 [[package]]
 name = "fdp-protocol"
-version = "0.1.6"
-source = "git+https://github.com/wolfmarine2/FerrumDesk.git?branch=main#7f3e69bd2402b45046423387d5d9ff3887c75a33"
+version = "0.1.10"
+source = "git+https://github.com/wolfmarine2/FerrumDesk.git?branch=main#f489a8947ed8be7298e50dc91318af472f243dcc"
 dependencies = [
  "blake3",
  "bytes",
@@ -1639,7 +1639,7 @@ dependencies = [
 
 [[package]]
 name = "ferrumterm-app"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3134,7 +3134,7 @@ dependencies = [
 
 [[package]]
 name = "net-tools"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "ed25519-dalek 2.2.0",
@@ -4250,18 +4250,19 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "proto-fdp"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "core-types",
  "fdp-protocol",
  "proto-ssh",
+ "rayon",
  "tokio",
 ]
 
 [[package]]
 name = "proto-legacy"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "cipher 0.4.4",
@@ -4273,7 +4274,7 @@ dependencies = [
 
 [[package]]
 name = "proto-pty"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "core-types",
@@ -4283,7 +4284,7 @@ dependencies = [
 
 [[package]]
 name = "proto-rdp"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "ironrdp-connector",
@@ -4302,7 +4303,7 @@ dependencies = [
 
 [[package]]
 name = "proto-ssh"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4799,7 +4800,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4812,7 +4813,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5578,12 +5579,12 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
 name = "terminal-pipeline"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "regex",
@@ -5937,7 +5938,7 @@ dependencies = [
 
 [[package]]
 name = "vault-store"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -6284,7 +6285,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

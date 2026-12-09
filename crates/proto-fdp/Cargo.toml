@@ -9,3 +9,4 @@ core-types.workspace = true
 proto-ssh.workspace = true
 tokio.workspace = true
 fdp-protocol.workspace = true
+rayon.workspace = true

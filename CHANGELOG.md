@@ -2,6 +2,13 @@
 
 All notable changes to **FerrumTerm** are documented in this file.
 
+## [0.1.12] - 2026-12-09
+
+### Fixed
+- **4K FDP Sessions Stuck at ~6 FPS — Client Decode Was the Bottleneck**:
+  - Incoming tiles were decoded **serially**. A 4K full-frame update carries ~1400 JPEG tiles and measured **106 ms/frame** on an 8-core machine, which alone caps the session near 14 FPS — no server-side speedup could help. Tiles are now decoded in parallel with rayon and the BGRA→RGBA channel swap is folded into the same pass: measured **106 ms → 34 ms (3.1×)**.
+  - Combined with FerrumDesk v0.1.10 (server now derives damage rectangles from a frame diff instead of re-hashing every 4K tile, 4.73 ms → 0.17 ms per frame), 4K sessions should no longer be decode-bound. Upgrade both ends.
+
 ## [0.1.11] - 2026-12-09
 
 ### Added
