@@ -1,7 +1,7 @@
 use crate::session_mgr::{RuntimeTab, SessionManager};
 use crate::theme::{ACCENT, AMBER, BG_ROOT, BG_TOOLBAR, BORDER, GREEN, PURPLE, RED, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY};
 use core_types::{ProtocolKind, SessionStatus};
-use eframe::egui::{self, Color32, ColorImage, CornerRadius, Key, Margin, RichText, Sense, Stroke, TextureOptions, Vec2};
+use eframe::egui::{self, Color32, ColorImage, CornerRadius, EventFilter, Key, Margin, RichText, Sense, Stroke, TextureOptions, Vec2};
 use proto_fdp::{
     keysym_to_evdev, FdpInputCmd, Modifiers as FdpModifiers, MouseButton as FdpMouseButton,
     QualityHint,
@@ -1079,6 +1079,19 @@ pub fn render_graphical_pane(
         // mirroring terminal panes so typing works immediately after connecting/switching tabs.
         ui.memory_mut(|m| m.request_focus(focus_id));
     }
+    // The remote desktop owns Tab / arrows / Escape while focused; without this lock egui
+    // would spend them on local focus navigation and the guest would never see them.
+    ui.memory_mut(|m| {
+        m.set_focus_lock_filter(
+            focus_id,
+            EventFilter {
+                tab: true,
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                escape: true,
+            },
+        );
+    });
 
     let to_remote_xy = |pos: egui::Pos2| -> (u16, u16) {
         let rx = (((pos.x - img_rect.left()) / img_rect.width()) * src_w)
@@ -1719,5 +1732,73 @@ mod tests {
         );
         assert_eq!(egui_key_to_scancode(Key::Plus), Some((0x0D, false)));
         assert_eq!(egui_key_to_scancode(Key::Colon), Some((0x27, false)));
+    }
+
+    /// Regression for "remote shortcuts lost": without a focus lock egui spends Tab on local
+    /// focus navigation (the canvas loses focus and every later key is dropped), while the
+    /// lock keeps the canvas focused and leaves the Tab event for the remote keyboard.
+    #[test]
+    fn focus_lock_keeps_tab_and_arrows_for_the_remote_pane() {
+        fn tab_pass(ctx: &egui::Context, canvas: egui::Id, other: egui::Id, lock: bool, tab: bool) {
+            let mut raw = egui::RawInput::default();
+            if tab {
+                raw.events.push(egui::Event::Key {
+                    key: Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            ctx.begin_pass(raw);
+            // Register the widgets' rects so the focus dead-man's-switch sees them as alive.
+            ctx.check_for_id_clash(canvas, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(100.0, 100.0)), "canvas");
+            ctx.check_for_id_clash(other, egui::Rect::from_min_size(egui::pos2(200.0, 0.0), egui::Vec2::new(50.0, 20.0)), "other");
+            ctx.memory_mut(|m| m.interested_in_focus(canvas, egui::LayerId::background()));
+            ctx.memory_mut(|m| m.interested_in_focus(other, egui::LayerId::background()));
+            if lock {
+                ctx.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        canvas,
+                        EventFilter {
+                            tab: true,
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            escape: true,
+                        },
+                    );
+                });
+            }
+            let mut output = ctx.end_pass();
+            output.textures_delta.clear();
+        }
+
+        let canvas = egui::Id::unique("gfx_canvas");
+        let other = egui::Id::unique("other_button");
+
+        // Unlocked (the old behaviour): Tab moves focus away from the canvas.
+        let ctx = egui::Context::default();
+        ctx.memory_mut(|m| m.request_focus(canvas));
+        tab_pass(&ctx, canvas, other, false, false);
+        tab_pass(&ctx, canvas, other, false, true);
+        assert!(
+            !ctx.memory(|m| m.has_focus(canvas)),
+            "without the lock Tab must navigate away (pre-fix behaviour)"
+        );
+
+        // Locked (the fix): the lock is re-applied every frame like the real pane does, so
+        // by the time Tab arrives the canvas keeps focus and still sees the press.
+        let ctx = egui::Context::default();
+        ctx.memory_mut(|m| m.request_focus(canvas));
+        tab_pass(&ctx, canvas, other, true, false);
+        tab_pass(&ctx, canvas, other, true, true);
+        assert!(
+            ctx.memory(|m| m.has_focus(canvas)),
+            "with the lock the canvas must keep focus on Tab"
+        );
+        assert!(ctx.input(|i| i.events.iter().any(|e| matches!(
+            e,
+            egui::Event::Key { key: Key::Tab, pressed: true, .. }
+        ))));
     }
 }

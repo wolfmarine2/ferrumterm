@@ -2,6 +2,15 @@
 
 All notable changes to **FerrumTerm** are documented in this file.
 
+## [0.1.15] - 2026-12-10
+
+### Fixed
+- **远程快捷键丢失（Ctrl+C / Ctrl+V / Tab / 方向键 / Esc 无效）**：两个客户端根因。
+  - eframe 默认开启 `clipboard_shortcuts`，egui-winit 会把 Ctrl+C/X/V 直接转成 `Copy/Cut/Paste` 事件并吞掉按键，远程桌面永远收不到这些键。现全局关闭该选项，远程面板收到真实按键；图形面板原有的 Ctrl+V 剪贴板同步与 `Paste` 处理继续负责粘贴。
+  - egui 默认把 Tab / 方向键 / Esc 用于本地焦点导航：图形画布没有焦点锁，按 Tab 会把焦点移走，之后所有按键都被丢弃。现给图形画布与终端画布设置全量焦点锁（`EventFilter`），这些键保留给远程 / shell。
+  - 终端保留经典 Ctrl+C（有选中=复制、无选中=SIGINT）与 Ctrl+V 粘贴行为；远程面板持有键盘时 Esc 不再误关本地弹窗。
+  - 新增回归测试：无焦点锁时 Tab 会移走焦点（旧行为），有焦点锁时画布保持焦点且仍收到 Tab 事件。
+
 ## [0.1.14] - 2026-12-09
 
 ### Fixed

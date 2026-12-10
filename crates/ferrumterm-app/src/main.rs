@@ -2235,12 +2235,21 @@ impl eframe::App for FerrumTermApp {
 
         // 6. Active Modal Window (Session Edit, New Folder, RDP Password, SFTP Input, Vault Unlock)
         if let Some(mut modal) = self.modal.take() {
+            // While a remote pane owns the keyboard, Escape belongs to the guest, not to
+            // the modal-close shortcut.
+            let remote_owns_keys = self.active_tab_id().is_some_and(|id| {
+                self.tabs.get(&id).is_some_and(|t| {
+                    t.protocol != ProtocolKind::Rdp
+                        && (t.terminal.is_some() || t.gfx.is_some())
+                })
+            });
             let outcome = modals::render_active_modal(
                 &ctx,
                 &mut modal,
                 &self.folders,
                 &self.sessions,
                 &self.credentials,
+                !remote_owns_keys,
             );
             match outcome {
                 ModalOutcome::None => {
@@ -2340,6 +2349,10 @@ fn main() -> eframe::Result<()> {
             .with_title(concat!("FerrumTerm v", env!("CARGO_PKG_VERSION"), " — 纯 Rust 原生远程运维工作台"))
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([640.0, 420.0]),
+        // Remote panes forward Ctrl+C/X/V to the guest as real key events (and sync the
+        // clipboard themselves); egui's built-in clipboard shortcuts would swallow those
+        // presses into Copy/Cut/Paste events that never reach the remote keyboard.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
 

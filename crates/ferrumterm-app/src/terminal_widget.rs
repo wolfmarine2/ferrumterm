@@ -1,7 +1,7 @@
 use crate::session_mgr::{RuntimeTab, SessionManager};
 use crate::theme::{ACCENT, AMBER, BG_TERMINAL, BG_TOOLBAR, BORDER, GREEN, RED, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY};
 use core_types::SessionStatus;
-use eframe::egui::{self, Color32, CornerRadius, Event, FontId, Key, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Event, EventFilter, FontId, Key, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::collections::HashMap;
 use std::num::NonZeroU16;
 use uuid::Uuid;
@@ -181,6 +181,19 @@ pub fn render_terminal_pane(
         }
     }
     let has_focus = ui.memory(|m| m.has_focus(focus_id)) && !modal_open && !term.search_open;
+    // Tab (completion), arrows (history) and Escape belong to the shell, not to egui's
+    // local focus navigation.
+    ui.memory_mut(|m| {
+        m.set_focus_lock_filter(
+            focus_id,
+            EventFilter {
+                tab: true,
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                escape: true,
+            },
+        );
+    });
 
     // Measure crisp monospace cell geometry
     let font_id = FontId::monospace(term.font_size);
@@ -324,6 +337,33 @@ pub fn render_terminal_pane(
                     } else {
                         // Classic terminal: Ctrl+C with no selection sends SIGINT (\x03)!
                         out.typed_bytes.push(0x03);
+                    }
+                }
+                // Clipboard shortcuts are disabled app-wide so remote panes receive real
+                // Ctrl+C/X/V key events; keep the classic terminal copy/paste behaviour here.
+                Event::Key {
+                    key: Key::C,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.ctrl && !modifiers.alt && !modifiers.shift => {
+                    if normalized_selection(term).is_some() {
+                        copy_selection_to_clipboard(term);
+                    } else {
+                        out.typed_bytes.push(0x03);
+                    }
+                }
+                Event::Key {
+                    key: Key::V,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.ctrl && !modifiers.alt && !modifiers.shift => {
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        if let Ok(text) = cb.get_text() {
+                            out.typed_bytes
+                                .extend_from_slice(encode_paste(&text, bracketed_paste).as_bytes());
+                        }
                     }
                 }
                 Event::Key {

@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "core-types"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "serde",
  "serde_json",
@@ -1637,7 +1637,7 @@ dependencies = [
 
 [[package]]
 name = "ferrumterm-app"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3141,7 +3141,7 @@ dependencies = [
 
 [[package]]
 name = "net-tools"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "ed25519-dalek 2.2.0",
@@ -4272,7 +4272,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "proto-fdp"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "core-types",
@@ -4284,7 +4284,7 @@ dependencies = [
 
 [[package]]
 name = "proto-legacy"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "cipher 0.4.4",
@@ -4296,7 +4296,7 @@ dependencies = [
 
 [[package]]
 name = "proto-pty"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "core-types",
@@ -4306,7 +4306,7 @@ dependencies = [
 
 [[package]]
 name = "proto-rdp"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "ironrdp-connector",
@@ -4325,7 +4325,7 @@ dependencies = [
 
 [[package]]
 name = "proto-ssh"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5556,7 +5556,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-pipeline"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "regex",
@@ -5910,7 +5910,7 @@ dependencies = [
 
 [[package]]
 name = "vault-store"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",

@@ -341,6 +341,7 @@ pub fn render_active_modal(
     folders: &[SessionFolder],
     sessions: &[SessionConfig],
     credentials: &[CredentialMeta],
+    escape_closes: bool,
 ) -> ModalOutcome {
     let mut outcome = ModalOutcome::None;
 
@@ -358,7 +359,7 @@ pub fn render_active_modal(
             );
         });
 
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if escape_closes && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         return ModalOutcome::Close;
     }
 
