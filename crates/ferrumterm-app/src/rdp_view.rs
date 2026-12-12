@@ -1066,32 +1066,39 @@ pub fn render_graphical_pane(
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::None);
     }
-    let focus_id = ui.make_persistent_id(("gfx_focus", tab_id));
+    // Reuse `interact_resp.id` as the focus ID so egui's Focus::end_pass always sees it in
+    // `used_ids` (never clearing focus or disabling set_focus_lock_filter!).
+    let focus_id = interact_resp.id;
+    let can_focus = !modal_open && !egui::Popup::is_any_open(ui.ctx());
+    if can_focus {
+        ui.memory_mut(|m| m.interested_in_focus(focus_id, ui.layer_id()));
+    }
     if interact_resp.clicked() || interact_resp.drag_started() {
         ui.memory_mut(|m| m.request_focus(focus_id));
         action = Some(RdpToolbarAction::PaneFocused);
-    } else if is_active_pane
-        && !modal_open
-        && !egui::Popup::is_any_open(ui.ctx())
-        && ui.memory(|m| m.focused().is_none())
-    {
+    } else if is_active_pane && can_focus && ui.memory(|m| m.focused().is_none()) {
         // Auto-focus the active graphical pane when nothing else holds keyboard focus,
         // mirroring terminal panes so typing works immediately after connecting/switching tabs.
         ui.memory_mut(|m| m.request_focus(focus_id));
     }
     // The remote desktop owns Tab / arrows / Escape while focused; without this lock egui
     // would spend them on local focus navigation and the guest would never see them.
-    ui.memory_mut(|m| {
-        m.set_focus_lock_filter(
-            focus_id,
-            EventFilter {
-                tab: true,
-                horizontal_arrows: true,
-                vertical_arrows: true,
-                escape: true,
-            },
-        );
-    });
+    if ui.memory(|m| m.has_focus(focus_id)) && can_focus {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                focus_id,
+                EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+        if interact_resp.gained_focus() || !ui.memory(|m| m.had_focus_last_frame(focus_id)) {
+            ui.ctx().request_repaint();
+        }
+    }
 
     let to_remote_xy = |pos: egui::Pos2| -> (u16, u16) {
         let rx = (((pos.x - img_rect.left()) / img_rect.width()) * src_w)

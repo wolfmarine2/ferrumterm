@@ -88,11 +88,15 @@ struct FerrumTermApp {
     last_central_phys: (i32, i32, i32, i32),
     /// Native GL textures of closed video tabs, handed to the next one that needs them.
     video_textures: session_mgr::VideoTexturePool,
+    pending_focus_tab: Option<Uuid>,
 }
 
 impl FerrumTermApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install_fonts_and_theme(&cc.egui_ctx);
+        // Disable egui's global Ctrl+Plus / Ctrl+Minus / Ctrl+0 GUI zoom so SSH terminals
+        // receive Ctrl+- / Ctrl+_ / Ctrl+0 cleanly without distorting the window scale.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
         let main_hwnd = extract_win32_hwnd(cc);
         #[cfg(windows)]
@@ -141,6 +145,7 @@ impl FerrumTermApp {
             is_fullscreen: false,
             last_central_phys: (340, 96, 1200, 760),
             video_textures: session_mgr::VideoTexturePool::default(),
+            pending_focus_tab: None,
         }
     }
 
@@ -236,6 +241,7 @@ impl FerrumTermApp {
         }
         self.panes[slot] = Some(id);
         self.focused_pane = slot;
+        self.pending_focus_tab = Some(id);
     }
 
     fn focus_tab(&mut self, id: Uuid) {
@@ -243,11 +249,13 @@ impl FerrumTermApp {
         for i in 0..count {
             if self.panes[i] == Some(id) {
                 self.focused_pane = i;
+                self.pending_focus_tab = Some(id);
                 return;
             }
         }
         let slot = self.focused_pane.min(count - 1);
         self.panes[slot] = Some(id);
+        self.pending_focus_tab = Some(id);
     }
 
     fn close_tab_by_id(&mut self, id: Uuid) {
@@ -1380,11 +1388,16 @@ impl FerrumTermApp {
         let has_editor = self.tabs.get(&tab_id).is_some_and(|t| t.editor.is_some());
 
         if has_terminal {
+            let force_focus = self.pending_focus_tab == Some(tab_id);
+            if force_focus {
+                self.pending_focus_tab = None;
+            }
             let term_out = if let Some(tab) = self.tabs.get_mut(&tab_id) {
                 terminal_widget::render_terminal_pane(
                     ui,
                     tab,
                     is_focused_pane,
+                    force_focus,
                     self.multi_exec,
                     modal_open,
                 )
@@ -1610,7 +1623,7 @@ impl eframe::App for FerrumTermApp {
         let rdp_has_kbd = proto_rdp::native_win::is_rdp_focused();
         #[cfg(not(windows))]
         let rdp_has_kbd = false;
-        if !rdp_has_kbd && ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+        if !rdp_has_kbd && ctx.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::F11)) {
             let next = !self.is_fullscreen;
             self.set_fullscreen(&ctx, next);
         }

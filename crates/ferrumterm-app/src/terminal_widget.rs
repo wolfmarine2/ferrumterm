@@ -35,6 +35,7 @@ pub fn render_terminal_pane(
     ui: &mut egui::Ui,
     tab: &mut RuntimeTab,
     is_active_pane: bool,
+    force_focus: bool,
     multi_exec_enabled: bool,
     modal_open: bool,
 ) -> TerminalUiOutput {
@@ -166,34 +167,48 @@ pub fn render_terminal_pane(
     let monitor_h = if has_monitor { 26.0 } else { 0.0 };
 
     // 2. Main Terminal Canvas
+    // Register the canvas interaction under `focus_id` itself so egui's Focus::end_pass
+    // dead-man's switch always sees `focus_id` in `used_ids` and never wipes terminal focus!
     let avail = ui.available_size();
     let canvas_size = Vec2::new(avail.x.max(80.0), (avail.y - monitor_h).max(80.0));
-    let (rect, response) = ui.allocate_exact_size(canvas_size, Sense::click_and_drag());
-
+    let (rect, _) = ui.allocate_exact_size(canvas_size, Sense::empty());
     let focus_id = ui.make_persistent_id(("term_focus", tab.id));
-    if response.clicked() || response.drag_started() {
+    let response = ui.interact(rect, focus_id, Sense::click_and_drag());
+
+    let can_focus = !modal_open && !egui::Popup::is_any_open(ui.ctx()) && !term.search_open;
+    if can_focus {
+        ui.memory_mut(|m| m.interested_in_focus(focus_id, ui.layer_id()));
+    }
+    if response.clicked() || response.drag_started() || (force_focus && can_focus) {
         ui.memory_mut(|m| m.request_focus(focus_id));
         out.focused = true;
-    } else if is_active_pane && !modal_open && !egui::Popup::is_any_open(ui.ctx()) && !term.search_open {
-        // Keep focus smoothly when active and no text box holds focus
+    } else if is_active_pane && can_focus {
+        // Keep focus smoothly when active and no other widget (e.g. TextEdit) holds focus
         if ui.memory(|m| m.focused().is_none()) {
             ui.memory_mut(|m| m.request_focus(focus_id));
         }
     }
     let has_focus = ui.memory(|m| m.has_focus(focus_id)) && !modal_open && !term.search_open;
-    // Tab (completion), arrows (history) and Escape belong to the shell, not to egui's
-    // local focus navigation.
-    ui.memory_mut(|m| {
-        m.set_focus_lock_filter(
-            focus_id,
-            EventFilter {
-                tab: true,
-                horizontal_arrows: true,
-                vertical_arrows: true,
-                escape: true,
-            },
-        );
-    });
+    if has_focus {
+        // Tab (completion), arrows (history) and Escape belong to the shell, not to egui's
+        // local focus navigation.
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                focus_id,
+                EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+        // `set_focus_lock_filter` requires `had_focus_last_frame(focus_id)`; repaint once when
+        // gaining focus so the lock installs immediately before any Tab/Arrow/Esc arrives.
+        if response.gained_focus() || !ui.memory(|m| m.had_focus_last_frame(focus_id)) {
+            ui.ctx().request_repaint();
+        }
+    }
 
     // Measure crisp monospace cell geometry
     let font_id = FontId::monospace(term.font_size);
@@ -312,13 +327,26 @@ pub fn render_terminal_pane(
     if has_focus {
         let app_cursor = term.parser.screen().application_cursor();
         let bracketed_paste = term.parser.screen().bracketed_paste();
-        let events = ui.input(|i| i.events.clone());
+        let (events, init_mods, insert_down) =
+            ui.input(|i| (i.events.clone(), i.modifiers, i.key_down(Key::Insert)));
+        let mut live_mods = init_mods;
+        let mut skip_next_alt_text = false;
 
         for ev in events {
             match ev {
+                Event::ModifiersChanged(m) => {
+                    live_mods = m;
+                }
                 Event::Text(text) => {
-                    // Ignore control characters already handled via Event::Key
-                    if !text.is_empty() && !text.chars().all(|c| c.is_control()) {
+                    if skip_next_alt_text {
+                        skip_next_alt_text = false;
+                        continue;
+                    }
+                    // Ignore control characters or Ctrl-modified text already handled via Event::Key
+                    if !(live_mods.ctrl || live_mods.command)
+                        && !text.is_empty()
+                        && !text.chars().all(|c| c.is_control())
+                    {
                         if term.parser.screen().scrollback() > 0 {
                             term.parser.screen_mut().set_scrollback(0);
                         }
@@ -326,66 +354,75 @@ pub fn render_terminal_pane(
                     }
                 }
                 Event::Paste(text) => {
+                    skip_next_alt_text = false;
                     if term.parser.screen().scrollback() > 0 {
                         term.parser.screen_mut().set_scrollback(0);
                     }
-                    out.typed_bytes.extend_from_slice(encode_paste(&text, bracketed_paste).as_bytes());
+                    out.typed_bytes
+                        .extend_from_slice(encode_paste(&text, bracketed_paste).as_bytes());
                 }
                 Event::Copy => {
+                    skip_next_alt_text = false;
                     if normalized_selection(term).is_some() {
                         copy_selection_to_clipboard(term);
-                    } else {
-                        // Classic terminal: Ctrl+C with no selection sends SIGINT (\x03)!
-                        out.typed_bytes.push(0x03);
-                    }
-                }
-                // Clipboard shortcuts are disabled app-wide so remote panes receive real
-                // Ctrl+C/X/V key events; keep the classic terminal copy/paste behaviour here.
-                Event::Key {
-                    key: Key::C,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if modifiers.ctrl && !modifiers.alt && !modifiers.shift => {
-                    if normalized_selection(term).is_some() {
-                        copy_selection_to_clipboard(term);
-                    } else {
-                        out.typed_bytes.push(0x03);
-                    }
-                }
-                Event::Key {
-                    key: Key::V,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if modifiers.ctrl && !modifiers.alt && !modifiers.shift => {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        if let Ok(text) = cb.get_text() {
-                            out.typed_bytes
-                                .extend_from_slice(encode_paste(&text, bracketed_paste).as_bytes());
+                        term.selection_anchor = None;
+                        term.selection_end = None;
+                    } else if !insert_down {
+                        if term.parser.screen().scrollback() > 0 {
+                            term.parser.screen_mut().set_scrollback(0);
                         }
+                        out.typed_bytes.push(0x03);
+                    }
+                }
+                Event::Cut => {
+                    skip_next_alt_text = false;
+                    if term.parser.screen().scrollback() > 0 {
+                        term.parser.screen_mut().set_scrollback(0);
+                    }
+                    if live_mods.ctrl || live_mods.command {
+                        out.typed_bytes.push(0x18);
+                    } else if live_mods.shift {
+                        out.typed_bytes.extend_from_slice(b"\x1b[3;2~");
+                    } else {
+                        out.typed_bytes.push(0x18);
                     }
                 }
                 Event::Key {
                     key,
+                    physical_key,
                     pressed: true,
                     modifiers,
                     ..
                 } => {
-                    // Ctrl+Shift+F -> open search bar
-                    if modifiers.ctrl && modifiers.shift && key == Key::F {
-                        term.search_open = !term.search_open;
+                    skip_next_alt_text = false;
+                    live_mods = modifiers;
+                    let ctrl = modifiers.ctrl || modifiers.command;
+
+                    // Clipboard shortcuts are disabled app-wide so remote panes receive real
+                    // Ctrl+C/X/V key events; keep classic terminal copy/paste/SIGINT behaviour:
+                    // - Ctrl+C: copy & clear selection if selected, otherwise send SIGINT (\x03)
+                    if ctrl && !modifiers.alt && !modifiers.shift && key == Key::C {
+                        if normalized_selection(term).is_some() {
+                            copy_selection_to_clipboard(term);
+                            term.selection_anchor = None;
+                            term.selection_end = None;
+                        } else {
+                            if term.parser.screen().scrollback() > 0 {
+                                term.parser.screen_mut().set_scrollback(0);
+                            }
+                            out.typed_bytes.push(0x03);
+                        }
                         continue;
                     }
-                    // Ctrl+Shift+C -> copy
-                    if modifiers.ctrl && modifiers.shift && key == Key::C {
-                        copy_selection_to_clipboard(term);
-                        continue;
-                    }
-                    // Ctrl+Shift+V -> paste
-                    if modifiers.ctrl && modifiers.shift && key == Key::V {
+                    // - Ctrl+V or Shift+Insert or Ctrl+Shift+V: paste clipboard text
+                    if (ctrl && !modifiers.alt && key == Key::V)
+                        || (modifiers.shift && !ctrl && !modifiers.alt && key == Key::Insert)
+                    {
                         if let Ok(mut cb) = arboard::Clipboard::new() {
                             if let Ok(text) = cb.get_text() {
+                                if term.parser.screen().scrollback() > 0 {
+                                    term.parser.screen_mut().set_scrollback(0);
+                                }
                                 out.typed_bytes.extend_from_slice(
                                     encode_paste(&text, bracketed_paste).as_bytes(),
                                 );
@@ -393,22 +430,41 @@ pub fn render_terminal_pane(
                         }
                         continue;
                     }
-                    // Shift+PageUp / Shift+PageDown -> local scrollback
-                    if modifiers.shift && key == Key::PageUp {
+                    // - Ctrl+Shift+C or Ctrl+Insert: copy selection & clear selection
+                    if (ctrl && modifiers.shift && !modifiers.alt && key == Key::C)
+                        || (ctrl && !modifiers.shift && !modifiers.alt && key == Key::Insert)
+                    {
+                        copy_selection_to_clipboard(term);
+                        term.selection_anchor = None;
+                        term.selection_end = None;
+                        continue;
+                    }
+                    // - Ctrl+Shift+F: open inline search bar
+                    if ctrl && modifiers.shift && !modifiers.alt && key == Key::F {
+                        term.search_open = !term.search_open;
+                        continue;
+                    }
+                    // - Shift+PageUp / Shift+PageDown (without Ctrl/Alt): local scrollback
+                    if modifiers.shift && !ctrl && !modifiers.alt && key == Key::PageUp {
                         let cur = term.parser.screen().scrollback();
                         let max_sb = term.parser.screen().scrollback_len();
                         let next = (cur + (term.rows as usize / 2).max(5)).min(max_sb);
                         term.parser.screen_mut().set_scrollback(next);
                         continue;
                     }
-                    if modifiers.shift && key == Key::PageDown {
+                    if modifiers.shift && !ctrl && !modifiers.alt && key == Key::PageDown {
                         let cur = term.parser.screen().scrollback();
                         let next = cur.saturating_sub((term.rows as usize / 2).max(5));
                         term.parser.screen_mut().set_scrollback(next);
                         continue;
                     }
 
-                    if let Some(seq) = translate_key(key, modifiers, app_cursor) {
+                    if let Some(seq) = translate_key(key, physical_key, modifiers, app_cursor) {
+                        if modifiers.alt && !ctrl && is_printable_alt_key(key, physical_key) {
+                            // egui-winit emits a companion Event::Text after Alt+<printable>;
+                            // skip it so we don't double-send the character after `\x1b<ch>`.
+                            skip_next_alt_text = true;
+                        }
                         if term.parser.screen().scrollback() > 0 {
                             term.parser.screen_mut().set_scrollback(0);
                         }
@@ -783,97 +839,330 @@ fn copy_selection_to_clipboard(term: &crate::session_mgr::TerminalState) {
     }
 }
 
-fn translate_key(key: Key, mods: egui::Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
-    // Ctrl+A .. Ctrl+Z (when Alt is not held)
-    if mods.ctrl && !mods.alt && !mods.shift {
-        let ctrl_byte = match key {
-            Key::A => Some(0x01),
-            Key::B => Some(0x02),
-            Key::C => Some(0x03),
-            Key::D => Some(0x04),
-            Key::E => Some(0x05),
-            Key::F => Some(0x06),
-            Key::G => Some(0x07),
-            Key::H => Some(0x08),
-            Key::I => Some(0x09),
-            Key::J => Some(0x0A),
-            Key::K => Some(0x0B),
-            Key::L => Some(0x0C),
-            Key::M => Some(0x0D),
-            Key::N => Some(0x0E),
-            Key::O => Some(0x0F),
-            Key::P => Some(0x10),
-            Key::Q => Some(0x11),
-            Key::R => Some(0x12),
-            Key::S => Some(0x13),
-            Key::T => Some(0x14),
-            Key::U => Some(0x15),
-            Key::V => Some(0x16),
-            Key::W => Some(0x17),
-            Key::X => Some(0x18),
-            Key::Y => Some(0x19),
-            Key::Z => Some(0x1A),
-            Key::OpenBracket => Some(0x1B),
-            Key::Backslash => Some(0x1C),
-            Key::CloseBracket => Some(0x1D),
-            _ => None,
-        };
-        if let Some(b) = ctrl_byte {
-            return Some(vec![b]);
+/// Standard xterm CSI modifier parameter:
+/// 1 = none, 2 = Shift, 3 = Alt, 4 = Shift+Alt, 5 = Ctrl, 6 = Ctrl+Shift, 7 = Ctrl+Alt, 8 = Ctrl+Shift+Alt.
+#[inline]
+fn xterm_modifier_param(mods: egui::Modifiers) -> u8 {
+    let ctrl = mods.ctrl || mods.command;
+    1 + u8::from(mods.shift) + (u8::from(mods.alt) << 1) + (u8::from(ctrl) << 2)
+}
+
+fn ctrl_byte_for_key(key: Key, physical_key: Option<Key>) -> Option<u8> {
+    let eff = match key {
+        Key::A
+        | Key::B
+        | Key::C
+        | Key::D
+        | Key::E
+        | Key::F
+        | Key::G
+        | Key::H
+        | Key::I
+        | Key::J
+        | Key::K
+        | Key::L
+        | Key::M
+        | Key::N
+        | Key::O
+        | Key::P
+        | Key::Q
+        | Key::R
+        | Key::S
+        | Key::T
+        | Key::U
+        | Key::V
+        | Key::W
+        | Key::X
+        | Key::Y
+        | Key::Z
+        | Key::Space
+        | Key::OpenBracket
+        | Key::OpenCurlyBracket
+        | Key::Backslash
+        | Key::Pipe
+        | Key::CloseBracket
+        | Key::CloseCurlyBracket
+        | Key::Minus
+        | Key::Slash
+        | Key::Questionmark
+        | Key::Num2
+        | Key::Num3
+        | Key::Num4
+        | Key::Num5
+        | Key::Num6
+        | Key::Num7
+        | Key::Num8 => key,
+        _ => physical_key.unwrap_or(key),
+    };
+    match eff {
+        Key::A => Some(0x01),
+        Key::B => Some(0x02),
+        Key::C => Some(0x03),
+        Key::D => Some(0x04),
+        Key::E => Some(0x05),
+        Key::F => Some(0x06),
+        Key::G => Some(0x07),
+        Key::H => Some(0x08),
+        Key::I => Some(0x09),
+        Key::J => Some(0x0A),
+        Key::K => Some(0x0B),
+        Key::L => Some(0x0C),
+        Key::M => Some(0x0D),
+        Key::N => Some(0x0E),
+        Key::O => Some(0x0F),
+        Key::P => Some(0x10),
+        Key::Q => Some(0x11),
+        Key::R => Some(0x12),
+        Key::S => Some(0x13),
+        Key::T => Some(0x14),
+        Key::U => Some(0x15),
+        Key::V => Some(0x16),
+        Key::W => Some(0x17),
+        Key::X => Some(0x18),
+        Key::Y => Some(0x19),
+        Key::Z => Some(0x1A),
+        // Ctrl+Space / Ctrl+@ / Ctrl+2 -> NUL
+        Key::Space | Key::Num2 => Some(0x00),
+        // Ctrl+[ / Ctrl+{ / Ctrl+3 -> ESC
+        Key::OpenBracket | Key::OpenCurlyBracket | Key::Num3 => Some(0x1B),
+        // Ctrl+\ / Ctrl+| / Ctrl+4 -> FS
+        Key::Backslash | Key::Pipe | Key::Num4 => Some(0x1C),
+        // Ctrl+] / Ctrl+} / Ctrl+5 -> GS
+        Key::CloseBracket | Key::CloseCurlyBracket | Key::Num5 => Some(0x1D),
+        // Ctrl+^ / Ctrl+6 -> RS
+        Key::Num6 => Some(0x1E),
+        // Ctrl+_ / Ctrl+- / Ctrl+/ / Ctrl+7 -> US (readline/nano/emacs undo)
+        Key::Minus | Key::Slash | Key::Num7 => Some(0x1F),
+        // Ctrl+? / Ctrl+8 -> DEL
+        Key::Questionmark | Key::Num8 => Some(0x7F),
+        _ => None,
+    }
+}
+
+fn printable_ascii_for_alt(key: Key, physical_key: Option<Key>, shift: bool) -> Option<u8> {
+    let eff = match key {
+        Key::A
+        | Key::B
+        | Key::C
+        | Key::D
+        | Key::E
+        | Key::F
+        | Key::G
+        | Key::H
+        | Key::I
+        | Key::J
+        | Key::K
+        | Key::L
+        | Key::M
+        | Key::N
+        | Key::O
+        | Key::P
+        | Key::Q
+        | Key::R
+        | Key::S
+        | Key::T
+        | Key::U
+        | Key::V
+        | Key::W
+        | Key::X
+        | Key::Y
+        | Key::Z
+        | Key::Num0
+        | Key::Num1
+        | Key::Num2
+        | Key::Num3
+        | Key::Num4
+        | Key::Num5
+        | Key::Num6
+        | Key::Num7
+        | Key::Num8
+        | Key::Num9
+        | Key::Space
+        | Key::Minus
+        | Key::Equals
+        | Key::Plus
+        | Key::OpenBracket
+        | Key::OpenCurlyBracket
+        | Key::CloseBracket
+        | Key::CloseCurlyBracket
+        | Key::Backslash
+        | Key::Pipe
+        | Key::Semicolon
+        | Key::Colon
+        | Key::Quote
+        | Key::Backtick
+        | Key::Comma
+        | Key::Period
+        | Key::Slash
+        | Key::Questionmark
+        | Key::Exclamationmark => key,
+        _ => physical_key.unwrap_or(key),
+    };
+    let letter = |lower: u8| Some(if shift { lower.to_ascii_uppercase() } else { lower });
+    match eff {
+        Key::A => letter(b'a'),
+        Key::B => letter(b'b'),
+        Key::C => letter(b'c'),
+        Key::D => letter(b'd'),
+        Key::E => letter(b'e'),
+        Key::F => letter(b'f'),
+        Key::G => letter(b'g'),
+        Key::H => letter(b'h'),
+        Key::I => letter(b'i'),
+        Key::J => letter(b'j'),
+        Key::K => letter(b'k'),
+        Key::L => letter(b'l'),
+        Key::M => letter(b'm'),
+        Key::N => letter(b'n'),
+        Key::O => letter(b'o'),
+        Key::P => letter(b'p'),
+        Key::Q => letter(b'q'),
+        Key::R => letter(b'r'),
+        Key::S => letter(b's'),
+        Key::T => letter(b't'),
+        Key::U => letter(b'u'),
+        Key::V => letter(b'v'),
+        Key::W => letter(b'w'),
+        Key::X => letter(b'x'),
+        Key::Y => letter(b'y'),
+        Key::Z => letter(b'z'),
+        Key::Num0 => Some(if shift { b')' } else { b'0' }),
+        Key::Num1 => Some(if shift { b'!' } else { b'1' }),
+        Key::Num2 => Some(if shift { b'@' } else { b'2' }),
+        Key::Num3 => Some(if shift { b'#' } else { b'3' }),
+        Key::Num4 => Some(if shift { b'$' } else { b'4' }),
+        Key::Num5 => Some(if shift { b'%' } else { b'5' }),
+        Key::Num6 => Some(if shift { b'^' } else { b'6' }),
+        Key::Num7 => Some(if shift { b'&' } else { b'7' }),
+        Key::Num8 => Some(if shift { b'*' } else { b'8' }),
+        Key::Num9 => Some(if shift { b'(' } else { b'9' }),
+        Key::Space => Some(b' '),
+        Key::Minus => Some(if shift { b'_' } else { b'-' }),
+        Key::Equals => Some(if shift { b'+' } else { b'=' }),
+        Key::Plus => Some(b'+'),
+        Key::OpenBracket => Some(if shift { b'{' } else { b'[' }),
+        Key::OpenCurlyBracket => Some(b'{'),
+        Key::CloseBracket => Some(if shift { b'}' } else { b']' }),
+        Key::CloseCurlyBracket => Some(b'}'),
+        Key::Backslash => Some(if shift { b'|' } else { b'\\' }),
+        Key::Pipe => Some(b'|'),
+        Key::Semicolon => Some(if shift { b':' } else { b';' }),
+        Key::Colon => Some(b':'),
+        Key::Quote => Some(if shift { b'"' } else { b'\'' }),
+        Key::Backtick => Some(if shift { b'~' } else { b'`' }),
+        Key::Comma => Some(if shift { b'<' } else { b',' }),
+        Key::Period => Some(if shift { b'>' } else { b'.' }),
+        Key::Slash => Some(if shift { b'?' } else { b'/' }),
+        Key::Questionmark => Some(b'?'),
+        Key::Exclamationmark => Some(b'!'),
+        _ => None,
+    }
+}
+
+fn is_printable_alt_key(key: Key, physical_key: Option<Key>) -> bool {
+    printable_ascii_for_alt(key, physical_key, false).is_some()
+}
+
+fn translate_key(
+    key: Key,
+    physical_key: Option<Key>,
+    mods: egui::Modifiers,
+    app_cursor: bool,
+) -> Option<Vec<u8>> {
+    let ctrl = mods.ctrl || mods.command;
+    let m = xterm_modifier_param(mods);
+
+    // 1. Ctrl (and Ctrl+Alt / Ctrl+Shift) control bytes
+    if ctrl {
+        if let Some(b) = ctrl_byte_for_key(key, physical_key) {
+            return Some(if mods.alt { vec![0x1b, b] } else { vec![b] });
         }
     }
 
-    let bytes: &[u8] = match key {
-        Key::Enter => b"\r",
-        Key::Backspace => {
-            if mods.ctrl {
-                b"\x17"
-            } else {
-                b"\x7f"
-            }
+    // 2. Special navigation, editing, and function keys (with full xterm modifier encoding)
+    let csi_final = |ch: u8, app: bool| -> Vec<u8> {
+        if m > 1 {
+            format!("\x1b[1;{m}{}", ch as char).into_bytes()
+        } else if app {
+            vec![0x1b, b'O', ch]
+        } else {
+            vec![0x1b, b'[', ch]
         }
-        Key::Tab => {
-            if mods.shift {
-                b"\x1b[Z"
-            } else {
-                b"\t"
-            }
+    };
+    let csi_tilde = |code: u8| -> Vec<u8> {
+        if m > 1 {
+            format!("\x1b[{code};{m}~").into_bytes()
+        } else {
+            format!("\x1b[{code}~").into_bytes()
         }
-        Key::Escape => b"\x1b",
-        Key::ArrowUp => {
-            if app_cursor { b"\x1bOA" } else { b"\x1b[A" }
-        }
-        Key::ArrowDown => {
-            if app_cursor { b"\x1bOB" } else { b"\x1b[B" }
-        }
-        Key::ArrowRight => {
-            if app_cursor { b"\x1bOC" } else { b"\x1b[C" }
-        }
-        Key::ArrowLeft => {
-            if app_cursor { b"\x1bOD" } else { b"\x1b[D" }
-        }
-        Key::Home => b"\x1b[H",
-        Key::End => b"\x1b[F",
-        Key::Insert => b"\x1b[2~",
-        Key::Delete => b"\x1b[3~",
-        Key::PageUp => b"\x1b[5~",
-        Key::PageDown => b"\x1b[6~",
-        Key::F1 => b"\x1bOP",
-        Key::F2 => b"\x1bOQ",
-        Key::F3 => b"\x1bOR",
-        Key::F4 => b"\x1bOS",
-        Key::F5 => b"\x1b[15~",
-        Key::F6 => b"\x1b[17~",
-        Key::F7 => b"\x1b[18~",
-        Key::F8 => b"\x1b[19~",
-        Key::F9 => b"\x1b[20~",
-        Key::F10 => b"\x1b[21~",
-        Key::F11 => b"\x1b[23~",
-        Key::F12 => b"\x1b[24~",
-        _ => return None,
     };
 
-    Some(bytes.to_vec())
+    match key {
+        Key::Enter => {
+            return Some(if mods.alt {
+                b"\x1b\r".to_vec()
+            } else {
+                b"\r".to_vec()
+            });
+        }
+        Key::Backspace => {
+            return Some(match (ctrl, mods.alt) {
+                (true, true) => b"\x1b\x17".to_vec(),
+                (true, false) => b"\x17".to_vec(),
+                (false, true) => b"\x1b\x7f".to_vec(),
+                (false, false) => b"\x7f".to_vec(),
+            });
+        }
+        Key::Tab => {
+            return Some(match (ctrl, mods.shift, mods.alt) {
+                (true, true, _) => b"\x1b[27;6;9~".to_vec(),
+                (true, false, _) => b"\x1b[27;5;9~".to_vec(),
+                (false, true, false) => b"\x1b[Z".to_vec(),
+                (false, false, true) => b"\x1b\t".to_vec(),
+                (false, true, true) => b"\x1b\x1b[Z".to_vec(),
+                (false, false, false) => b"\t".to_vec(),
+            });
+        }
+        Key::Escape => {
+            return Some(if mods.alt {
+                b"\x1b\x1b".to_vec()
+            } else {
+                b"\x1b".to_vec()
+            });
+        }
+        Key::ArrowUp => return Some(csi_final(b'A', app_cursor)),
+        Key::ArrowDown => return Some(csi_final(b'B', app_cursor)),
+        Key::ArrowRight => return Some(csi_final(b'C', app_cursor)),
+        Key::ArrowLeft => return Some(csi_final(b'D', app_cursor)),
+        Key::Home => return Some(csi_final(b'H', false)),
+        Key::End => return Some(csi_final(b'F', false)),
+        Key::Insert => return Some(csi_tilde(2)),
+        Key::Delete => return Some(csi_tilde(3)),
+        Key::PageUp => return Some(csi_tilde(5)),
+        Key::PageDown => return Some(csi_tilde(6)),
+        Key::F1 => return Some(csi_final(b'P', true)),
+        Key::F2 => return Some(csi_final(b'Q', true)),
+        Key::F3 => return Some(csi_final(b'R', true)),
+        Key::F4 => return Some(csi_final(b'S', true)),
+        Key::F5 => return Some(csi_tilde(15)),
+        Key::F6 => return Some(csi_tilde(17)),
+        Key::F7 => return Some(csi_tilde(18)),
+        Key::F8 => return Some(csi_tilde(19)),
+        Key::F9 => return Some(csi_tilde(20)),
+        Key::F10 => return Some(csi_tilde(21)),
+        Key::F11 => return Some(csi_tilde(23)),
+        Key::F12 => return Some(csi_tilde(24)),
+        _ => {}
+    }
+
+    // 3. Alt (Meta) + printable ASCII -> ESC-prefixed character (\x1bb, \x1bf, \x1b., etc.)
+    if mods.alt && !ctrl {
+        if let Some(ch) = printable_ascii_for_alt(key, physical_key, mods.shift) {
+            return Some(vec![0x1b, ch]);
+        }
+    }
+
+    None
 }
 
 fn resolve_cell_colors(cell: &vt100::Cell) -> (Color32, Color32) {
@@ -926,4 +1215,208 @@ fn ansi_256_color(idx: u8) -> Color32 {
     }
     let gray = 8 + (idx - 232) * 10;
     Color32::from_rgb(gray, gray, gray)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_mgr::{SessionBackend, TerminalState};
+    use core_types::ProtocolKind;
+    use eframe::egui::{Modifiers, RawInput};
+
+    fn mods(ctrl: bool, shift: bool, alt: bool) -> Modifiers {
+        Modifiers {
+            alt,
+            ctrl,
+            shift,
+            mac_cmd: false,
+            command: ctrl,
+        }
+    }
+
+    #[test]
+    fn translate_key_supports_ctrl_shift_alt_and_xterm_modifiers() {
+        // Basic Ctrl+letter & Ctrl+symbol control bytes
+        assert_eq!(translate_key(Key::C, Some(Key::C), mods(true, false, false), false), Some(vec![0x03]));
+        assert_eq!(translate_key(Key::L, Some(Key::L), mods(true, false, false), false), Some(vec![0x0C]));
+        assert_eq!(translate_key(Key::X, Some(Key::X), mods(true, false, false), false), Some(vec![0x18]));
+        assert_eq!(translate_key(Key::Space, Some(Key::Space), mods(true, false, false), false), Some(vec![0x00]));
+        assert_eq!(translate_key(Key::Num2, Some(Key::Num2), mods(true, true, false), false), Some(vec![0x00]));
+        assert_eq!(translate_key(Key::Num6, Some(Key::Num6), mods(true, true, false), false), Some(vec![0x1E]));
+        assert_eq!(translate_key(Key::Minus, Some(Key::Minus), mods(true, true, false), false), Some(vec![0x1F]));
+        assert_eq!(translate_key(Key::Slash, Some(Key::Slash), mods(true, false, false), false), Some(vec![0x1F]));
+        assert_eq!(translate_key(Key::W, Some(Key::W), mods(true, true, false), false), Some(vec![0x17]));
+        assert_eq!(translate_key(Key::A, Some(Key::A), mods(true, false, true), false), Some(vec![0x1B, 0x01]));
+
+        // xterm modified arrows / Home / End / Delete / Function keys
+        assert_eq!(translate_key(Key::ArrowLeft, None, mods(true, false, false), false), Some(b"\x1b[1;5D".to_vec()));
+        assert_eq!(translate_key(Key::ArrowRight, None, mods(false, true, false), false), Some(b"\x1b[1;2C".to_vec()));
+        assert_eq!(translate_key(Key::ArrowUp, None, mods(false, false, true), true), Some(b"\x1b[1;3A".to_vec()));
+        assert_eq!(translate_key(Key::ArrowDown, None, mods(true, true, false), false), Some(b"\x1b[1;6B".to_vec()));
+        assert_eq!(translate_key(Key::Home, None, mods(true, false, false), false), Some(b"\x1b[1;5H".to_vec()));
+        assert_eq!(translate_key(Key::End, None, mods(false, true, false), false), Some(b"\x1b[1;2F".to_vec()));
+        assert_eq!(translate_key(Key::Delete, None, mods(true, false, false), false), Some(b"\x1b[3;5~".to_vec()));
+        assert_eq!(translate_key(Key::F1, None, mods(false, true, false), false), Some(b"\x1b[1;2P".to_vec()));
+        assert_eq!(translate_key(Key::F5, None, mods(true, false, false), false), Some(b"\x1b[15;5~".to_vec()));
+
+        // Tab & Backspace variants
+        assert_eq!(translate_key(Key::Tab, None, mods(false, true, false), false), Some(b"\x1b[Z".to_vec()));
+        assert_eq!(translate_key(Key::Tab, None, mods(true, false, false), false), Some(b"\x1b[27;5;9~".to_vec()));
+        assert_eq!(translate_key(Key::Backspace, None, mods(false, false, true), false), Some(b"\x1b\x7f".to_vec()));
+
+        // Alt (Meta) printable chords
+        assert_eq!(translate_key(Key::B, Some(Key::B), mods(false, false, true), false), Some(b"\x1bb".to_vec()));
+        assert_eq!(translate_key(Key::B, Some(Key::B), mods(false, true, true), false), Some(b"\x1bB".to_vec()));
+        assert_eq!(translate_key(Key::Period, Some(Key::Period), mods(false, false, true), false), Some(b"\x1b.".to_vec()));
+        assert_eq!(translate_key(Key::Enter, None, mods(false, false, true), false), Some(b"\x1b\r".to_vec()));
+    }
+
+    #[test]
+    fn terminal_keeps_focus_across_frames_and_handles_ctrl_shift_alt_chords() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+
+        let mut tab = RuntimeTab {
+            id: Uuid::new_v4(),
+            session_id: None,
+            title: "ssh-test".into(),
+            protocol: ProtocolKind::Ssh,
+            status: SessionStatus::Active,
+            error: None,
+            cwd: None,
+            sftp_available: false,
+            scp_fallback: false,
+            x11_active: false,
+            monitor_metrics: None,
+            backend: SessionBackend::Connecting,
+            terminal: Some(TerminalState::new(80, 24, false)),
+            rdp: None,
+            fdp: None,
+            gfx: None,
+            editor: None,
+        };
+
+        let mut run_frame = |mut events: Vec<Event>, modifiers: Modifiers, force_focus: bool| -> TerminalUiOutput {
+            let mut raw = RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0)));
+            raw.events.push(Event::ModifiersChanged(modifiers));
+            raw.events.append(&mut events);
+            let mut captured = TerminalUiOutput::default();
+            let output = ctx.run_ui(raw, |ui| {
+                captured = render_terminal_pane(ui, &mut tab, true, force_focus, false, false);
+            });
+            output.drop_without_applying_deltas();
+            captured
+        };
+
+        // Frame 1..3: gain focus and keep it across multiple frames (proves dead-man's switch
+        // does not clear focus and set_focus_lock_filter installs cleanly!)
+        let _ = run_frame(vec![], Modifiers::NONE, true);
+        let _ = run_frame(vec![], Modifiers::NONE, false);
+        let _ = run_frame(vec![], Modifiers::NONE, false);
+
+        // Frame 4: pressing Tab, Shift+Tab, Escape must NOT move focus to toolbar buttons
+        let out_nav = run_frame(
+            vec![
+                Event::Key {
+                    key: Key::Tab,
+                    physical_key: Some(Key::Tab),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::Key {
+                    key: Key::Tab,
+                    physical_key: Some(Key::Tab),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods(false, true, false),
+                },
+                Event::Key {
+                    key: Key::Escape,
+                    physical_key: Some(Key::Escape),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            Modifiers::NONE,
+            false,
+        );
+        assert_eq!(out_nav.typed_bytes, b"\t\x1b[Z\x1b");
+
+        // Frame 5: pressing Ctrl modifier alone on frame N must NOT lose focus on frame N+1
+        let _ = run_frame(vec![], mods(true, false, false), false);
+
+        // Frame 6: Ctrl+L, Ctrl+X, Ctrl+C (with clipboard_shortcuts=false), Ctrl+ArrowLeft all work!
+        let out_ctrl = run_frame(
+            vec![
+                Event::Key {
+                    key: Key::L,
+                    physical_key: Some(Key::L),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods(true, false, false),
+                },
+                Event::Key {
+                    key: Key::X,
+                    physical_key: Some(Key::X),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods(true, false, false),
+                },
+                Event::Key {
+                    key: Key::C,
+                    physical_key: Some(Key::C),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods(true, false, false),
+                },
+                Event::Key {
+                    key: Key::ArrowLeft,
+                    physical_key: Some(Key::ArrowLeft),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods(true, false, false),
+                },
+            ],
+            mods(true, false, false),
+            false,
+        );
+        assert_eq!(out_ctrl.typed_bytes, b"\x0c\x18\x03\x1b[1;5D");
+
+        // Frame 7: Alt+B followed by egui-winit's companion Event::Text("b") emits ONLY `\x1bb`
+        let out_alt = run_frame(
+            vec![
+                Event::Key {
+                    key: Key::B,
+                    physical_key: Some(Key::B),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods(false, false, true),
+                },
+                Event::Text("b".into()),
+            ],
+            mods(false, false, true),
+            false,
+        );
+        assert_eq!(out_alt.typed_bytes, b"\x1bb");
+
+        // Frame 8: Shift+A emits "A" cleanly
+        let out_shift = run_frame(
+            vec![
+                Event::Key {
+                    key: Key::A,
+                    physical_key: Some(Key::A),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods(false, true, false),
+                },
+                Event::Text("A".into()),
+            ],
+            mods(false, true, false),
+            false,
+        );
+        assert_eq!(out_shift.typed_bytes, b"A");
+    }
 }
