@@ -94,7 +94,7 @@ pub struct SessionOptions {
     pub rdp_width: u16,
     pub rdp_height: u16,
     pub rdp_domain: Option<String>,
-    /// KeyboardHookMode for native mstscax RDP: 1 = remote always (default), 2 = fullscreen only, 0 = local
+    /// KeyboardHookMode for native mstscax RDP: 2 = fullscreen only (default, matches mstsc.exe), 1 = remote always, 0 = local
     #[serde(default = "default_rdp_keyboard_hook_mode")]
     pub rdp_keyboard_hook_mode: i32,
     /// FerrumDesk (FDP v1) transport: "ssh_stdio" (default, via SSH exec --stdio) or "tcp" (direct --listen)
@@ -175,7 +175,7 @@ impl Default for SessionOptions {
 }
 
 fn default_rdp_keyboard_hook_mode() -> i32 {
-    1
+    2
 }
 
 fn default_fdp_transport() -> String {

@@ -476,7 +476,7 @@ pub fn render_graphical_pane(
                                 if ui
                                     .small_button(RichText::new(hk_lbl).size(11.0).color(hk_col))
                                     .on_hover_text(
-                                        "点击切换 RDP 键盘钩子模式（自动重连生效）：\n• 全远程 (1)：窗口和全屏时 Win+D / Alt+Tab 等均发往远程\n• 仅全屏 (2)：仅全屏时接管系统快捷键，窗口模式兼容本机输入法\n• 本机兼容 (0)：关闭底层键盘钩子，适合排查 Shift / 第三方输入法冲突",
+                                        "点击切换 RDP 键盘钩子模式（自动重连生效）：\n• 仅全屏 (2，推荐)：与系统 mstsc 默认一致，仅全屏时接管系统快捷键，避免窗口模式干扰本机游戏与 Alt+Tab\n• 全远程 (1)：窗口和全屏时 Win+D / Alt+Tab 等均发往远程\n• 本机兼容 (0)：关闭 Win 键钩子处理，适合排查 Shift / 第三方输入法冲突",
                                     )
                                     .clicked()
                                 {
@@ -747,13 +747,14 @@ pub fn render_graphical_pane(
                 rdp.last_rect_phys = (px, py, pw, ph);
 
                 #[cfg(windows)]
-                let (cur_dpi, cur_move_gen, in_sizemove) = (
+                let (cur_dpi, cur_move_gen, in_sizemove, is_main_fg) = (
                     proto_rdp::native_win::get_window_dpi(mgr.main_hwnd),
                     proto_rdp::native_win::main_window_move_generation(),
                     proto_rdp::native_win::is_main_window_in_sizemove(),
+                    proto_rdp::native_win::is_window_foreground_on_ui_thread(mgr.main_hwnd),
                 );
                 #[cfg(not(windows))]
-                let (cur_dpi, cur_move_gen, in_sizemove) = (96u32, 0u64, false);
+                let (cur_dpi, cur_move_gen, in_sizemove, is_main_fg) = (96u32, 0u64, false, true);
 
                 let dpi_or_monitor_changed =
                     cur_dpi != rdp.last_monitor_dpi || cur_move_gen != rdp.last_move_gen;
@@ -767,9 +768,12 @@ pub fn render_graphical_pane(
                     rdp.pending_fit_at = Some(Instant::now() + Duration::from_millis(320));
                 }
 
-                // Never call blocking COM UpdateSessionDisplaySettings mid-drag or while a modal/popup hides RDP!
-                if in_sizemove || modal_open || egui::Popup::is_any_open(ui.ctx()) {
-                    if rdp.pending_fit_at.is_some() {
+                // Never call blocking COM UpdateSessionDisplaySettings mid-drag, while FerrumTerm
+                // is in the background (e.g. a fullscreen local game sent WM_DISPLAYCHANGE!), or
+                // while a modal/popup hides RDP. When backgrounded, keep pending_fit_at queued
+                // with ZERO background repaint timers until FerrumTerm regains foreground!
+                if in_sizemove || !is_main_fg || modal_open || egui::Popup::is_any_open(ui.ctx()) {
+                    if is_main_fg && rdp.pending_fit_at.is_some() {
                         rdp.pending_fit_at = Some(Instant::now() + Duration::from_millis(320));
                     }
                 } else if let Some(when) = rdp.pending_fit_at {
@@ -823,7 +827,12 @@ pub fn render_graphical_pane(
             }
         }
         #[cfg(windows)]
-        if !detached && !rdp_fs && !modal_open && !egui::Popup::is_any_open(ui.ctx()) {
+        if !detached
+            && !rdp_fs
+            && !modal_open
+            && !egui::Popup::is_any_open(ui.ctx())
+            && proto_rdp::native_win::is_window_foreground_on_ui_thread(mgr.main_hwnd)
+        {
             proto_rdp::native_win::focus_rdp_if_connected_on_ui_thread(tab_id);
             if resp.clicked() {
                 proto_rdp::native_win::focus_rdp_on_ui_thread(tab_id);

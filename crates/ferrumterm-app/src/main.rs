@@ -1297,6 +1297,9 @@ impl FerrumTermApp {
     fn sync_native_rdp_hwnds(&self, ctx: &egui::Context, placements: &[NativeRdpPlacement]) {
         #[cfg(windows)]
         {
+            if proto_rdp::native_win::is_window_minimized_on_ui_thread(self.mgr.main_hwnd) {
+                return;
+            }
             proto_rdp::native_win::ensure_clip_children_on_ui_thread(self.mgr.main_hwnd);
             let blocked_by_overlay = self.modal.is_some() || egui::Popup::is_any_open(ctx);
             if blocked_by_overlay {
@@ -2322,7 +2325,14 @@ impl eframe::App for FerrumTermApp {
                         }
                     });
                 });
-            ctx.request_repaint_after(Duration::from_millis(250));
+            #[cfg(windows)]
+            let allow_toast_timer =
+                !proto_rdp::native_win::is_window_minimized_on_ui_thread(self.mgr.main_hwnd);
+            #[cfg(not(windows))]
+            let allow_toast_timer = true;
+            if allow_toast_timer {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
         }
     }
 

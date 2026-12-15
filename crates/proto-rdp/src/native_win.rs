@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow, RedrawWindow,
     SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
-    RDW_UPDATENOW, TRANSPARENT,
+    TRANSPARENT,
 };
 use windows::Win32::System::Com::{
     IDispatch, DISPATCH_FLAGS, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT,
@@ -35,23 +35,27 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::Ime::{
     ImmAssociateContextEx, ImmGetContext, ImmReleaseContext, HIMC, IACE_CHILDREN, IACE_DEFAULT,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetActiveWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetFocus, SetActiveWindow, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+    VK_SHIFT,
+};
 use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_REMOVE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows,
     GetClientRect, GetForegroundWindow, GetParent, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, IsChild, IsZoomed, MoveWindow, PostMessageW, RegisterClassW,
+    GetWindowRect, IsChild, IsIconic, IsZoomed, MoveWindow, PostMessageW, RegisterClassW,
     SetForegroundWindow, SetParent, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
     ShowWindow, CS_HREDRAW, CS_VREDRAW, DLGC_WANTALLKEYS, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA,
-    GWLP_WNDPROC, HWND_TOP, MA_ACTIVATE, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
-    SW_SHOW, WA_ACTIVE, WA_INACTIVE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETDLGCODE, WM_KEYFIRST,
-    WM_KEYLAST, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONDOWN, WM_SETFOCUS, WM_SIZE, WNDCLASSW, WNDPROC, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME,
-    WS_EX_STATICEDGE, WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
+    GWLP_WNDPROC, HWND_TOP, MA_ACTIVATE, MSG, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WA_ACTIVE, WA_INACTIVE, WINDOWPLACEMENT, WM_ACTIVATE,
+    WM_ACTIVATEAPP, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+    WM_EXITSIZEMOVE, WM_GETDLGCODE, WM_KEYFIRST, WM_KEYLAST, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SETFOCUS, WM_SIZE, WNDCLASSW,
+    WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE,
+    WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_WINDOWEDGE, WS_MAXIMIZE,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
+    WS_THICKFRAME, WS_VISIBLE,
 };
 use windows_core::{BSTR, GUID, HRESULT, IUnknown, Interface, PCWSTR};
 
@@ -137,18 +141,161 @@ unsafe fn reset_rdp_modifiers_inner(disp: &IDispatch) -> Result<()> {
     Ok(())
 }
 
-/// Unregisters winit's unused process-wide Raw Input Keyboard registration (HID 0x01/0x06)
-/// so embedded mstscax.dll has uncontested keyboard input ownership.
-/// egui/eframe receives all keyboard events via WM_KEYDOWN/WM_CHAR (never DeviceEvent::Key).
-pub fn disable_winit_raw_keyboard_input() {
+/// Unregisters winit's unused process-wide Raw Input Keyboard (HID 0x01/0x06) and
+/// Mouse (HID 0x01/0x02) registrations so:
+/// 1. High-polling-rate gaming mice (1000Hz–8000Hz) do not flood winit's hidden
+///    `thread_msg_target` with WM_INPUT / DeviceEvent::MouseMotion storms and trigger
+///    redundant eframe OpenGL SwapBuffers on the UI thread (which mstscax.dll couples to
+///    its IHWindowClass input thread via AttachThreadInput!).
+/// 2. Embedded mstscax.dll has uncontested process-wide Raw Input ownership.
+/// egui/eframe receives all pointer and keyboard events via standard WM_MOUSEMOVE /
+/// WM_LBUTTONDOWN / WM_MOUSEWHEEL / WM_KEYDOWN / WM_CHAR (FerrumTerm never uses
+/// egui::Event::MouseMoved raw deltas or DeviceEvent::Key).
+pub fn disable_winit_raw_input() {
     unsafe {
-        let dev = [RAWINPUTDEVICE {
+        // Remove keyboard & mouse independently so a failure on one never blocks the other.
+        let kbd = [RAWINPUTDEVICE {
             usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
             usUsage: 0x06,     // HID_USAGE_GENERIC_KEYBOARD
             dwFlags: RIDEV_REMOVE,
             hwndTarget: HWND::default(),
         }];
-        let _ = RegisterRawInputDevices(&dev, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+        let _ = RegisterRawInputDevices(&kbd, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+
+        let mouse = [RAWINPUTDEVICE {
+            usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+            usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
+            dwFlags: RIDEV_REMOVE,
+            hwndTarget: HWND::default(),
+        }];
+        let _ = RegisterRawInputDevices(&mouse, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+    }
+}
+
+/// Backward-compatible alias for [`disable_winit_raw_input`].
+pub fn disable_winit_raw_keyboard_input() {
+    disable_winit_raw_input();
+}
+
+/// Returns true iff `host_hwnd` is the active non-minimized foreground window.
+#[inline]
+unsafe fn is_host_window_foreground(host_hwnd: HWND) -> bool {
+    if host_hwnd.is_invalid() || IsIconic(host_hwnd).as_bool() {
+        return false;
+    }
+    let fg = GetForegroundWindow();
+    !fg.is_invalid() && (fg == host_hwnd || IsChild(host_hwnd, fg).as_bool())
+}
+
+/// Thread-safe Win32 check: true iff `hwnd_raw` is the active non-minimized foreground window.
+pub fn is_window_foreground_on_ui_thread(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe { is_host_window_foreground(HWND(hwnd_raw as *mut c_void)) }
+}
+
+/// Thread-safe Win32 check: true iff `hwnd_raw` is currently minimized (`IsIconic`).
+pub fn is_window_minimized_on_ui_thread(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe { IsIconic(HWND(hwnd_raw as *mut c_void)).as_bool() }
+}
+
+/// Returns true if any physical Shift / Ctrl / Alt / Win modifier key is currently held down.
+#[inline]
+unsafe fn any_modifier_key_down() -> bool {
+    [
+        VK_SHIFT.0 as i32,
+        VK_CONTROL.0 as i32,
+        VK_MENU.0 as i32,
+        VK_LWIN.0 as i32,
+        VK_RWIN.0 as i32,
+    ]
+    .into_iter()
+    .any(|vk| GetAsyncKeyState(vk) < 0)
+}
+
+/// Deactivates an RDP control's OLE frame activation AND guarantees Win32 keyboard focus
+/// is released off its `IHWindowClass` subtree so mstscax.dll immediately executes
+/// `WM_KILLFOCUS` -> `SuspendKeyboardHook` (`UnhookWindowsHookEx(WH_KEYBOARD_LL)`) and
+/// `ReleaseRelativeMouse` (`RegisterRawInputDevices(MOUSE, RIDEV_REMOVE)`).
+unsafe fn deactivate_rdp_instance(clip_hwnd: HWND, ipao: Option<&IOleInPlaceActiveObject>) {
+    if let Some(ipao) = ipao {
+        let _ = ipao.OnFrameWindowActivate(false);
+    }
+    let focused = GetFocus();
+    if !focused.is_invalid()
+        && (focused == clip_hwnd || IsChild(clip_hwnd, focused).as_bool())
+    {
+        let _ = SetFocus(None);
+    }
+}
+
+/// Deactivates ALL live RDP instances (embedded, detached, and fullscreen) when the entire
+/// FerrumTerm process loses foreground (`WM_ACTIVATEAPP(FALSE)`), guaranteeing zero lingering
+/// `WH_KEYBOARD_LL` hooks while the user is in another app or local game.
+unsafe fn deactivate_all_rdp_instances() {
+    let all: Vec<(HWND, Option<IOleInPlaceActiveObject>)> = INSTANCES.with(|cell| {
+        let Ok(map) = cell.try_borrow() else {
+            return Vec::new();
+        };
+        map.values()
+            .map(|i| (i.clip_hwnd, i.ipao.clone()))
+            .collect()
+    });
+    for (clip, ipao) in all {
+        deactivate_rdp_instance(clip, ipao.as_ref());
+    }
+}
+
+/// Queues a non-blocking remote modifier key-up reset on `target_hwnd` ONLY when a modifier
+/// key (Alt/Ctrl/Shift/Win, e.g. Alt+Tab) is actually held at deactivation time, so switching
+/// to a local game never stalls `WM_ACTIVATE(WA_INACTIVE)` on synchronous COM `SendKeys`.
+unsafe fn post_async_modifier_reset_if_needed(target_hwnd: HWND, runtime_id: Uuid) {
+    if !any_modifier_key_down() {
+        return;
+    }
+    PENDING_MODIFIER_RESETS.with(|cell| {
+        if let Ok(mut pending) = cell.try_borrow_mut() {
+            if !pending.contains(&runtime_id) {
+                pending.push(runtime_id);
+            }
+        }
+    });
+    let _ = PostMessageW(
+        Some(target_hwnd),
+        WM_APP_RESET_MODIFIERS,
+        WPARAM(0),
+        LPARAM(0),
+    );
+}
+
+unsafe fn drain_pending_modifier_resets() {
+    let ids: Vec<Uuid> = PENDING_MODIFIER_RESETS.with(|cell| {
+        cell.try_borrow_mut()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
+    });
+    for uid in ids {
+        let still_inactive = INSTANCES.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|map| {
+                    map.get(&uid).map(|i| {
+                        let host = i
+                            .fullscreen_hwnd
+                            .or(i.detached_hwnd)
+                            .unwrap_or(i.main_hwnd);
+                        !is_host_window_foreground(host)
+                    })
+                })
+                .unwrap_or(false)
+        });
+        if still_inactive {
+            let _ = reset_rdp_modifiers_on_ui_thread_no_focus(uid);
+        }
     }
 }
 
@@ -386,7 +533,7 @@ unsafe fn layout_rdp_fullscreen_children(hwnd: HWND, uid: Uuid) {
             Some(clip_hwnd),
             None,
             None,
-            RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            RDW_INVALIDATE | RDW_ALLCHILDREN,
         );
     }
 }
@@ -613,15 +760,33 @@ unsafe extern "system" fn rdp_fullscreen_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_RESET_MODIFIERS => {
+            drain_pending_modifier_resets();
+            LRESULT(0)
+        }
+        WM_ACTIVATEAPP => {
+            if wparam.0 == 0 {
+                deactivate_all_rdp_instances();
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_ACTIVATE => {
             if !uid_ptr.is_null() {
                 let uid = *uid_ptr;
                 let active = ((wparam.0 & 0xFFFF) as u32) != WA_INACTIVE;
-                notify_instance_frame_activate(uid, active);
                 if active {
+                    notify_instance_frame_activate(uid, true);
                     focus_rdp_on_ui_thread(uid);
                 } else {
-                    let _ = reset_rdp_modifiers_on_ui_thread_no_focus(uid);
+                    let target = INSTANCES.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|map| map.get(&uid).map(|i| (i.clip_hwnd, i.ipao.clone())))
+                    });
+                    if let Some((clip, ipao)) = target {
+                        deactivate_rdp_instance(clip, ipao.as_ref());
+                    }
+                    post_async_modifier_reset_if_needed(hwnd, uid);
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -663,7 +828,7 @@ unsafe extern "system" fn clip_wnd_proc(
             });
             if let Some((clip, ax, ipao)) = target {
                 ensure_clip_ime_not_wiped(clip);
-                focus_rdp_control(ax, ipao.as_ref());
+                focus_rdp_control_unchecked(ax, ipao.as_ref());
                 return LRESULT(0);
             }
         }
@@ -677,7 +842,7 @@ unsafe extern "system" fn clip_wnd_proc(
             });
             if let Some((clip, ax, ipao)) = target {
                 ensure_clip_ime_not_wiped(clip);
-                focus_rdp_control(ax, ipao.as_ref());
+                focus_rdp_control_unchecked(ax, ipao.as_ref());
             }
             return LRESULT(MA_ACTIVATE as isize);
         }
@@ -694,11 +859,8 @@ unsafe extern "system" fn detached_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_SIZE => {
-            let mut rc = RECT::default();
-            if GetClientRect(hwnd, &mut rc).is_ok() {
-                let w = (rc.right - rc.left).max(1);
-                let h = (rc.bottom - rc.top).max(1);
-                let uid_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Uuid;
+            let uid_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Uuid;
+            if wparam.0 == SIZE_MINIMIZED as usize {
                 if !uid_ptr.is_null() {
                     let uid = *uid_ptr;
                     let target = INSTANCES.with(|cell| {
@@ -706,11 +868,37 @@ unsafe extern "system" fn detached_wnd_proc(
                             return None;
                         };
                         let inst = map.get_mut(&uid)?;
+                        inst.minimized_hidden = true;
+                        Some((inst.clip_hwnd, inst.ipao.clone()))
+                    });
+                    if let Some((clip_hwnd, ipao)) = target {
+                        deactivate_rdp_instance(clip_hwnd, ipao.as_ref());
+                        let _ = ShowWindow(clip_hwnd, SW_HIDE);
+                    }
+                }
+                return LRESULT(0);
+            }
+            let mut rc = RECT::default();
+            if GetClientRect(hwnd, &mut rc).is_ok() {
+                let w = (rc.right - rc.left).max(1);
+                let h = (rc.bottom - rc.top).max(1);
+                if !uid_ptr.is_null() {
+                    let uid = *uid_ptr;
+                    let target = INSTANCES.with(|cell| {
+                        let Ok(mut map) = cell.try_borrow_mut() else {
+                            return None;
+                        };
+                        let inst = map.get_mut(&uid)?;
+                        let was_min = inst.minimized_hidden;
+                        inst.minimized_hidden = false;
                         inst.last_view_w = w as u32;
                         inst.last_view_h = h as u32;
-                        Some((inst.clip_hwnd, inst.ax_hwnd))
+                        Some((inst.clip_hwnd, inst.ax_hwnd, was_min))
                     });
-                    if let Some((clip_hwnd, ax_hwnd)) = target {
+                    if let Some((clip_hwnd, ax_hwnd, was_min)) = target {
+                        if was_min {
+                            let _ = ShowWindow(clip_hwnd, SW_SHOWNOACTIVATE);
+                        }
                         let _ = MoveWindow(clip_hwnd, 0, 0, w, h, true);
                         let _ = MoveWindow(ax_hwnd, 0, 0, w, h, true);
                     }
@@ -753,16 +941,34 @@ unsafe extern "system" fn detached_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_RESET_MODIFIERS => {
+            drain_pending_modifier_resets();
+            LRESULT(0)
+        }
+        WM_ACTIVATEAPP => {
+            if wparam.0 == 0 {
+                deactivate_all_rdp_instances();
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_ACTIVATE => {
             let uid_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Uuid;
             if !uid_ptr.is_null() {
                 let uid = *uid_ptr;
                 let active = ((wparam.0 & 0xFFFF) as u32) != WA_INACTIVE;
-                notify_instance_frame_activate(uid, active);
                 if active {
+                    notify_instance_frame_activate(uid, true);
                     focus_rdp_on_ui_thread(uid);
                 } else {
-                    let _ = reset_rdp_modifiers_on_ui_thread_no_focus(uid);
+                    let target = INSTANCES.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|map| map.get(&uid).map(|i| (i.clip_hwnd, i.ipao.clone())))
+                    });
+                    if let Some((clip, ipao)) = target {
+                        deactivate_rdp_instance(clip, ipao.as_ref());
+                    }
+                    post_async_modifier_reset_if_needed(hwnd, uid);
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -868,11 +1074,13 @@ struct NativeRdpInstance {
     last_applied_h: u32,
     last_applied_scale: u32,
     last_placed: Option<(i32, i32, i32, i32, bool)>,
+    minimized_hidden: bool,
     on_detached_changed: Option<Arc<dyn Fn(bool) + Send + Sync>>,
 }
 
 thread_local! {
     static INSTANCES: RefCell<HashMap<Uuid, NativeRdpInstance>> = RefCell::new(HashMap::new());
+    static PENDING_MODIFIER_RESETS: RefCell<Vec<Uuid>> = RefCell::new(Vec::new());
 }
 
 // ============================================================================
@@ -1113,10 +1321,30 @@ unsafe fn apply_rdp_properties(
         let _ = disp_put(&adv, "RedirectClipboard", make_var_bool(true));
         let _ = disp_put(&adv, "EnableAutoReconnect", make_var_bool(true));
         let _ = disp_put(&adv, "DisplayConnectionBar", make_var_bool(false));
-        let _ = disp_put(&adv, "GrabFocusOnConnect", make_var_bool(true));
+        // CRITICAL: Never let mstscax steal Win32 focus on connect or background auto-reconnect
+        // while the user is in a local game or another app (focusing IHWindowClass installs
+        // mstscax's global WH_KEYBOARD_LL hook!). We explicitly focus IHWindowClass only when
+        // FerrumTerm itself is the active foreground window.
+        let _ = disp_put(&adv, "GrabFocusOnConnect", make_var_bool(false));
         let _ = disp_put(&adv, "AcceleratorPassthrough", make_var_i4(1));
-        let _ = disp_put(&adv, "EnableWindowsKey", make_var_i4(1));
+        let _ = disp_put(
+            &adv,
+            "EnableWindowsKey",
+            make_var_i4(if hook_mode == 0 { 0 } else { 1 }),
+        );
         let _ = disp_put(&adv, "allowBackgroundInput", make_var_i4(0));
+        // Prevent mstscax from entering relative mouse capture (RIDEV_CAPTUREMOUSE |
+        // RIDEV_NOLEGACY) or SuperPan raw-mouse registration that conflicts with gaming mice.
+        let _ = disp_put(&adv, "RelativeMouseMode", make_var_bool(false));
+        let _ = disp_put(&adv, "EnableSuperPan", make_var_bool(false));
+        // Explicitly disable unused USB / PnP / SmartCard / Printer / Port / Drive redirection
+        // so mstscax never polls local USB/HID buses in the background.
+        let _ = disp_put(&adv, "RedirectDevices", make_var_bool(false));
+        let _ = disp_put(&adv, "RedirectPOSDevices", make_var_bool(false));
+        let _ = disp_put(&adv, "RedirectSmartCards", make_var_bool(false));
+        let _ = disp_put(&adv, "RedirectPrinters", make_var_bool(false));
+        let _ = disp_put(&adv, "RedirectPorts", make_var_bool(false));
+        let _ = disp_put(&adv, "RedirectDrives", make_var_bool(false));
         let _ = disp_put(&adv, "Compress", make_var_i4(1));
         let _ = disp_put(&adv, "BitmapPeristence", make_var_i4(1));
     }
@@ -1129,6 +1357,9 @@ unsafe fn apply_rdp_properties(
     let _ = set_extended_property(disp, "DesktopScaleFactor", make_var_u4(scale));
     let _ = set_extended_property(disp, "DeviceScaleFactor", make_var_u4(100));
     let _ = set_extended_property(disp, "EnableHardwareMode", make_var_bool(false));
+    let _ = set_extended_property(disp, "AllowRelativeMouseMode", make_var_bool(false));
+    // Suppress remote graphics updates while minimized so background RDP produces zero DWM load.
+    let _ = set_extended_property(disp, "RemoteDesktop_SuppressWhenMinimized", make_var_u4(2));
 
     Ok(())
 }
@@ -1157,7 +1388,9 @@ unsafe fn find_ih_hwnd(ax_hwnd: HWND) -> Option<HWND> {
     input_hwnd
 }
 
-unsafe fn focus_rdp_control(ax_hwnd: HWND, ipao: Option<&IOleInPlaceActiveObject>) {
+/// Activates and focuses the embedded mstscax control unconditionally (ONLY for direct
+/// user click / WM_MOUSEACTIVATE / WM_SETFOCUS / explicit SetForegroundWindow transitions).
+unsafe fn focus_rdp_control_unchecked(ax_hwnd: HWND, ipao: Option<&IOleInPlaceActiveObject>) {
     if let Some(ipao) = ipao {
         let _ = ipao.OnFrameWindowActivate(true);
     }
@@ -1176,6 +1409,21 @@ unsafe fn focus_rdp_control(ax_hwnd: HWND, ipao: Option<&IOleInPlaceActiveObject
     let _ = SetFocus(Some(ax_hwnd));
 }
 
+/// Activates and focuses the embedded mstscax control ONLY if its top-level host window is
+/// currently the non-minimized foreground window. Prevents background repaints, reconnects,
+/// or timers from ever re-arming mstscax's global `WH_KEYBOARD_LL` hook while another app
+/// or local game is in the foreground.
+unsafe fn focus_rdp_control(
+    host_hwnd: HWND,
+    ax_hwnd: HWND,
+    ipao: Option<&IOleInPlaceActiveObject>,
+) {
+    if !is_host_window_foreground(host_hwnd) {
+        return;
+    }
+    focus_rdp_control_unchecked(ax_hwnd, ipao);
+}
+
 fn notify_instance_frame_activate(runtime_id: Uuid, active: bool) {
     let ipao = INSTANCES.with(|cell| {
         cell.try_borrow()
@@ -1191,19 +1439,25 @@ fn notify_instance_frame_activate(runtime_id: Uuid, active: bool) {
 
 pub fn focus_rdp_on_ui_thread(runtime_id: Uuid) {
     let target = INSTANCES.with(|cell| {
-        cell.try_borrow()
-            .ok()
-            .and_then(|map| map.get(&runtime_id).map(|i| (i.ax_hwnd, i.ipao.clone())))
+        cell.try_borrow().ok().and_then(|map| {
+            map.get(&runtime_id).map(|i| {
+                let host = i
+                    .fullscreen_hwnd
+                    .or(i.detached_hwnd)
+                    .unwrap_or(i.main_hwnd);
+                (host, i.ax_hwnd, i.ipao.clone())
+            })
+        })
     });
-    if let Some((ax, ipao)) = target {
+    if let Some((host, ax, ipao)) = target {
         unsafe {
-            focus_rdp_control(ax, ipao.as_ref());
+            focus_rdp_control(host, ax, ipao.as_ref());
         }
     }
 }
 
 /// Ensures IHWindowClass receives initial keyboard focus once mstscax finishes creating it
-/// asynchronously after Connect().
+/// asynchronously after Connect(), ONLY while its host window is the active foreground window.
 pub fn focus_rdp_if_connected_on_ui_thread(runtime_id: Uuid) {
     let target = INSTANCES.with(|cell| {
         let Ok(mut map) = cell.try_borrow_mut() else {
@@ -1213,7 +1467,14 @@ pub fn focus_rdp_if_connected_on_ui_thread(runtime_id: Uuid) {
         if inst.initial_input_focused {
             return None;
         }
+        let host = inst
+            .fullscreen_hwnd
+            .or(inst.detached_hwnd)
+            .unwrap_or(inst.main_hwnd);
         unsafe {
+            if !is_host_window_foreground(host) {
+                return None;
+            }
             let ih = find_ih_hwnd(inst.ax_hwnd)?;
             inst.initial_input_focused = true;
             Some((ih, inst.ipao.clone()))
@@ -1407,7 +1668,7 @@ pub fn set_keyboard_hook_mode_on_ui_thread(runtime_id: Uuid, mode: i32) -> Resul
             clamped,
         )?;
         disp_call(&dispatch, "Connect", Vec::new())?;
-        focus_rdp_control(ax_hwnd, ipao.as_ref());
+        focus_rdp_control(active_hwnd, ax_hwnd, ipao.as_ref());
     }
     Ok(clamped)
 }
@@ -1427,7 +1688,7 @@ pub fn create_embedded_rdp_on_ui_thread(
 
     unsafe {
         let _ = OleInitialize(None);
-        disable_winit_raw_keyboard_input();
+        disable_winit_raw_input();
         let main_hwnd = HWND(parent_hwnd_raw as *mut c_void);
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let monitor_scale = detect_monitor_scale(main_hwnd);
@@ -1570,11 +1831,16 @@ pub fn create_embedded_rdp_on_ui_thread(
             hook_mode,
         )?;
 
-        if let Some(ref active_obj) = ipao {
-            let _ = active_obj.OnFrameWindowActivate(true);
+        let main_fg = is_host_window_foreground(main_hwnd);
+        if main_fg {
+            if let Some(ref active_obj) = ipao {
+                let _ = active_obj.OnFrameWindowActivate(true);
+            }
         }
         disp_call(&dispatch, "Connect", Vec::new())?;
-        focus_rdp_control(ax_hwnd, ipao.as_ref());
+        if main_fg {
+            focus_rdp_control(main_hwnd, ax_hwnd, ipao.as_ref());
+        }
 
         INSTANCES.with(|cell| {
             cell.borrow_mut().insert(
@@ -1603,6 +1869,7 @@ pub fn create_embedded_rdp_on_ui_thread(
                     last_applied_h: desk_h,
                     last_applied_scale: monitor_scale,
                     last_placed: Some((cfg.view_x.max(0), cfg.view_y.max(0), init_w, init_h, true)),
+                    minimized_hidden: false,
                     on_detached_changed: Some(on_detached_changed),
                 },
             );
@@ -1631,6 +1898,7 @@ pub fn set_viewport_on_ui_thread(
             ipao: Option<IOleInPlaceActiveObject>,
         },
         Show {
+            main_hwnd: HWND,
             clip_hwnd: HWND,
             ax_hwnd: HWND,
             ipao: Option<IOleInPlaceActiveObject>,
@@ -1650,6 +1918,11 @@ pub fn set_viewport_on_ui_thread(
         if inst.detached_hwnd.is_some() || inst.fullscreen_hwnd.is_some() {
             return ViewportAction::Noop;
         }
+        // Never unhide or repaint embedded RDP while main_hwnd is minimized (WM_SIZE/SIZE_MINIMIZED
+        // already hid clip_hwnd so mstscax suspends background GDI rendering).
+        if unsafe { IsIconic(inst.main_hwnd).as_bool() } && visible {
+            return ViewportAction::Noop;
+        }
         let target_x = x.max(0);
         let target_y = y.max(0);
         let target_vis = visible && w >= 16 && h >= 16;
@@ -1660,7 +1933,7 @@ pub fn set_viewport_on_ui_thread(
         };
         if inst.last_placed == Some(next_state) {
             inst.zoom_percent = zoom_percent.clamp(50, 250);
-            if target_vis {
+            if target_vis && unsafe { is_host_window_foreground(inst.main_hwnd) } {
                 unsafe {
                     ensure_clip_ime_not_wiped(inst.clip_hwnd);
                 }
@@ -1671,6 +1944,7 @@ pub fn set_viewport_on_ui_thread(
         inst.last_placed = Some(next_state);
 
         if !target_vis {
+            inst.minimized_hidden = false;
             return ViewportAction::Hide {
                 main_hwnd: inst.main_hwnd,
                 clip_hwnd: inst.clip_hwnd,
@@ -1678,10 +1952,12 @@ pub fn set_viewport_on_ui_thread(
             };
         }
 
+        inst.minimized_hidden = false;
         inst.last_view_w = w as u32;
         inst.last_view_h = h as u32;
         inst.zoom_percent = zoom_percent.clamp(50, 250);
         ViewportAction::Show {
+            main_hwnd: inst.main_hwnd,
             clip_hwnd: inst.clip_hwnd,
             ax_hwnd: inst.ax_hwnd,
             ipao: inst.ipao.clone(),
@@ -1704,9 +1980,7 @@ pub fn set_viewport_on_ui_thread(
                 let focused = GetFocus();
                 let had_focus = !focused.is_invalid()
                     && (focused == clip_hwnd || IsChild(clip_hwnd, focused).as_bool());
-                if let Some(ipao) = ipao {
-                    let _ = ipao.OnFrameWindowActivate(false);
-                }
+                deactivate_rdp_instance(clip_hwnd, ipao.as_ref());
                 let _ = ShowWindow(clip_hwnd, SW_HIDE);
                 // Hiding a focused child drops Win32 focus to NULL; hand focus straight back
                 // to main_hwnd when hiding for a modal/popup/non-RDP tab (skip when switching
@@ -1719,6 +1993,7 @@ pub fn set_viewport_on_ui_thread(
                 }
             }
             ViewportAction::Show {
+                main_hwnd,
                 clip_hwnd,
                 ax_hwnd,
                 ipao,
@@ -1728,7 +2003,10 @@ pub fn set_viewport_on_ui_thread(
                 w,
                 h,
             } => {
-                ensure_clip_ime_not_wiped(clip_hwnd);
+                let fg = is_host_window_foreground(main_hwnd);
+                if fg {
+                    ensure_clip_ime_not_wiped(clip_hwnd);
+                }
                 if !was_visible {
                     let _ = SetWindowPos(
                         clip_hwnd,
@@ -1739,17 +2017,19 @@ pub fn set_viewport_on_ui_thread(
                         h,
                         SWP_SHOWWINDOW | SWP_NOACTIVATE,
                     );
-                    if let Some(ipao) = ipao {
-                        let _ = ipao.OnFrameWindowActivate(true);
+                    if fg {
+                        if let Some(ipao) = ipao {
+                            let _ = ipao.OnFrameWindowActivate(true);
+                        }
                     }
                     let _ = MoveWindow(ax_hwnd, 0, 0, w.max(64), h.max(64), true);
-                    // Force complete repaint of ActiveX child tree (OPWindowClass) even if (w, h)
-                    // did not change across hide -> show tab/modal transitions!
+                    // Force repaint of ActiveX child tree (OPWindowClass) asynchronously without
+                    // RDW_UPDATENOW so we never synchronously stall the UI thread.
                     let _ = RedrawWindow(
                         Some(clip_hwnd),
                         None,
                         None,
-                        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
                     );
                 } else {
                     let _ = SetWindowPos(
@@ -1891,7 +2171,7 @@ pub fn fit_display_on_ui_thread(
             Some(clip_hwnd),
             None,
             None,
-            RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            RDW_INVALIDATE | RDW_ALLCHILDREN,
         );
         Ok((w, h, desk_scale))
     }
@@ -1968,9 +2248,9 @@ pub fn set_detached_on_ui_thread(runtime_id: Uuid, detach: bool) -> Result<bool>
                 Some(clip_hwnd),
                 None,
                 None,
-                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
             );
-            focus_rdp_control(ax_hwnd, ipao.as_ref());
+            focus_rdp_control(det_hwnd, ax_hwnd, ipao.as_ref());
         }
         Ok(true)
     } else {
@@ -2015,9 +2295,9 @@ pub fn set_detached_on_ui_thread(runtime_id: Uuid, detach: bool) -> Result<bool>
                     Some(clip_hwnd),
                     None,
                     None,
-                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
                 );
-                focus_rdp_control(ax_hwnd, ipao.as_ref());
+                focus_rdp_control(main_hwnd, ax_hwnd, ipao.as_ref());
             }
         }
         Ok(false)
@@ -2095,7 +2375,7 @@ pub fn reconnect_on_ui_thread(
             hook_mode,
         )?;
         disp_call(&dispatch, "Connect", Vec::new())?;
-        focus_rdp_control(ax_hwnd, ipao.as_ref());
+        focus_rdp_control(active_hwnd, ax_hwnd, ipao.as_ref());
     }
     Ok(())
 }
@@ -2203,9 +2483,9 @@ pub fn set_rdp_fullscreen_on_ui_thread(runtime_id: Uuid, enter: bool) -> Result<
                     Some(clip_hwnd),
                     None,
                     None,
-                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
                 );
-                focus_rdp_control(ax_hwnd, ipao.as_ref());
+                focus_rdp_control(fs_hwnd, ax_hwnd, ipao.as_ref());
             }
             (true, Some(main_hwnd.0 as isize))
         }
@@ -2254,9 +2534,9 @@ pub fn set_rdp_fullscreen_on_ui_thread(runtime_id: Uuid, enter: bool) -> Result<
                     Some(clip_hwnd),
                     None,
                     None,
-                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
                 );
-                focus_rdp_control(ax_hwnd, ipao.as_ref());
+                focus_rdp_control(target_parent, ax_hwnd, ipao.as_ref());
             }
         }
         (false, Some(main_hwnd.0 as isize))
@@ -2351,6 +2631,7 @@ struct MainHookState {
 
 static MAIN_IN_SIZEMOVE: AtomicBool = AtomicBool::new(false);
 static MAIN_MOVE_GEN: AtomicU64 = AtomicU64::new(0);
+static MAIN_DEFERRED_WAKE: AtomicBool = AtomicBool::new(false);
 static IN_DPI_FIX: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
@@ -2409,6 +2690,7 @@ pub fn get_window_dpi(hwnd_raw: isize) -> u32 {
 }
 
 const WM_APP_SET_FULLSCREEN: u32 = WM_APP + 41;
+const WM_APP_RESET_MODIFIERS: u32 = WM_APP + 42;
 
 /// Asynchronously posts borderless fullscreen transition so it NEVER executes re-entrantly inside
 /// eframe::App::ui / OpenGL SwapBuffers!
@@ -2550,7 +2832,7 @@ pub fn install_main_window_hook(hwnd_raw: isize, on_wake: Arc<dyn Fn() + Send + 
             return;
         }
         unsafe {
-            disable_winit_raw_keyboard_input();
+            disable_winit_raw_input();
             let hwnd = HWND(hwnd_raw as *mut c_void);
             let prev_raw = SetWindowLongPtrW(
                 hwnd,
@@ -2593,6 +2875,11 @@ unsafe extern "system" fn main_subclass_wnd_proc(
         if let Some(f) = wake {
             f();
         }
+        return LRESULT(0);
+    }
+
+    if msg == WM_APP_RESET_MODIFIERS {
+        drain_pending_modifier_resets();
         return LRESULT(0);
     }
 
@@ -2694,44 +2981,157 @@ unsafe extern "system" fn main_subclass_wnd_proc(
                 f();
             }
         }
-        WM_EXITSIZEMOVE | WM_DISPLAYCHANGE | WM_SIZE => {
+        WM_EXITSIZEMOVE => {
             ensure_clip_children_on_ui_thread(key);
-            if msg != WM_SIZE {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
             if let Some(f) = wake {
                 f();
+            }
+        }
+        WM_DISPLAYCHANGE => {
+            // Fullscreen games broadcast WM_DISPLAYCHANGE whenever launching, alt-tabbing, or
+            // switching resolution/refresh rate. Never force an OpenGL SwapBuffers or COM RDP
+            // display update while FerrumTerm is in the background or minimized — defer until
+            // FerrumTerm actually regains foreground!
+            ensure_clip_children_on_ui_thread(key);
+            if is_host_window_foreground(hwnd) {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                if let Some(f) = wake {
+                    f();
+                }
+            } else {
+                MAIN_DEFERRED_WAKE.store(true, Ordering::SeqCst);
+            }
+        }
+        WM_SIZE => {
+            ensure_clip_children_on_ui_thread(key);
+            if wparam.0 == SIZE_MINIMIZED as usize {
+                // Hide visible embedded RDP HWNDs while minimized so mstscax suspends background
+                // GDI rendering and releases any active WH_KEYBOARD_LL hook cleanly.
+                let to_hide: Vec<(HWND, Option<IOleInPlaceActiveObject>)> = INSTANCES.with(|cell| {
+                    let Ok(mut map) = cell.try_borrow_mut() else {
+                        return Vec::new();
+                    };
+                    let mut out = Vec::new();
+                    for inst in map.values_mut() {
+                        if inst.main_hwnd == hwnd
+                            && inst.detached_hwnd.is_none()
+                            && inst.fullscreen_hwnd.is_none()
+                            && inst.last_placed.map(|p| p.4).unwrap_or(false)
+                            && !inst.minimized_hidden
+                        {
+                            inst.minimized_hidden = true;
+                            out.push((inst.clip_hwnd, inst.ipao.clone()));
+                        }
+                    }
+                    out
+                });
+                for (clip_hwnd, ipao) in to_hide {
+                    deactivate_rdp_instance(clip_hwnd, ipao.as_ref());
+                    let _ = ShowWindow(clip_hwnd, SW_HIDE);
+                }
+            } else {
+                let to_restore: Vec<HWND> = INSTANCES.with(|cell| {
+                    let Ok(mut map) = cell.try_borrow_mut() else {
+                        return Vec::new();
+                    };
+                    let mut out = Vec::new();
+                    for inst in map.values_mut() {
+                        if inst.main_hwnd == hwnd && inst.minimized_hidden {
+                            inst.minimized_hidden = false;
+                            if inst.detached_hwnd.is_none()
+                                && inst.fullscreen_hwnd.is_none()
+                                && inst.last_placed.map(|p| p.4).unwrap_or(false)
+                            {
+                                out.push(inst.clip_hwnd);
+                            }
+                        }
+                    }
+                    out
+                });
+                for clip_hwnd in to_restore {
+                    let _ = ShowWindow(clip_hwnd, SW_SHOWNOACTIVATE);
+                    let _ = RedrawWindow(
+                        Some(clip_hwnd),
+                        None,
+                        None,
+                        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                    );
+                }
+                if !IsIconic(hwnd).as_bool() {
+                    if let Some(f) = wake {
+                        f();
+                    }
+                }
+            }
+        }
+        WM_ACTIVATEAPP => {
+            if wparam.0 == 0 {
+                // Entire FerrumTerm process deactivated (e.g. user switched into a local game).
+                // Guarantee EVERY embedded/detached/fullscreen RDP drops OLE activation and
+                // IHWindowClass focus so mstscax immediately calls UnhookWindowsHookEx(WH_KEYBOARD_LL)!
+                deactivate_all_rdp_instances();
             }
         }
         WM_ACTIVATE => {
             let act_state = (wparam.0 & 0xFFFF) as u32;
             let active = act_state != WA_INACTIVE;
-            let embedded_visible: Vec<(Uuid, HWND, Option<IOleInPlaceActiveObject>)> =
-                INSTANCES.with(|cell| {
-                    let Ok(map) = cell.try_borrow() else {
-                        return Vec::new();
-                    };
-                    map.iter()
-                        .filter(|(_, i)| {
-                            i.main_hwnd == hwnd
-                                && i.detached_hwnd.is_none()
-                                && i.fullscreen_hwnd.is_none()
-                                && i.last_placed.map(|p| p.4).unwrap_or(false)
-                        })
-                        .map(|(&uid, i)| (uid, i.ax_hwnd, i.ipao.clone()))
-                        .collect()
-                });
-            let mut focused_one = false;
-            for (uid, ax, ipao) in embedded_visible {
-                if let Some(ref active_obj) = ipao {
-                    let _ = active_obj.OnFrameWindowActivate(active);
+            if active {
+                if MAIN_DEFERRED_WAKE.swap(false, Ordering::SeqCst) {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    if let Some(f) = wake {
+                        f();
+                    }
                 }
-                if !active {
-                    let _ = reset_rdp_modifiers_on_ui_thread_no_focus(uid);
-                } else if act_state == WA_ACTIVE && !focused_one {
-                    // Alt-Tab back to FerrumTerm with an embedded RDP pane visible -> restore IHWindowClass focus!
-                    focus_rdp_control(ax, ipao.as_ref());
-                    focused_one = true;
+                let embedded_visible: Vec<(HWND, Option<IOleInPlaceActiveObject>)> =
+                    INSTANCES.with(|cell| {
+                        let Ok(map) = cell.try_borrow() else {
+                            return Vec::new();
+                        };
+                        map.values()
+                            .filter(|i| {
+                                i.main_hwnd == hwnd
+                                    && i.detached_hwnd.is_none()
+                                    && i.fullscreen_hwnd.is_none()
+                                    && !i.minimized_hidden
+                                    && i.last_placed.map(|p| p.4).unwrap_or(false)
+                            })
+                            .map(|i| (i.ax_hwnd, i.ipao.clone()))
+                            .collect()
+                    });
+                let mut focused_one = false;
+                for (ax, ipao) in embedded_visible {
+                    if let Some(ref active_obj) = ipao {
+                        let _ = active_obj.OnFrameWindowActivate(true);
+                    }
+                    if act_state == WA_ACTIVE && !focused_one {
+                        // Alt-Tab back to FerrumTerm with an embedded RDP pane visible -> restore IHWindowClass focus!
+                        focus_rdp_control_unchecked(ax, ipao.as_ref());
+                        focused_one = true;
+                    }
+                }
+            } else {
+                // Deactivating FerrumTerm (e.g. clicking/Alt-Tabbing into a local game):
+                // Release OLE activation & IHWindowClass focus on ALL embedded instances so
+                // mstscax immediately unhooks WH_KEYBOARD_LL, and NEVER block WM_ACTIVATE on
+                // synchronous COM SendKeys (post async reset only when a modifier key is held).
+                let embedded_all: Vec<(Uuid, HWND, Option<IOleInPlaceActiveObject>)> =
+                    INSTANCES.with(|cell| {
+                        let Ok(map) = cell.try_borrow() else {
+                            return Vec::new();
+                        };
+                        map.iter()
+                            .filter(|(_, i)| {
+                                i.main_hwnd == hwnd
+                                    && i.detached_hwnd.is_none()
+                                    && i.fullscreen_hwnd.is_none()
+                            })
+                            .map(|(&uid, i)| (uid, i.clip_hwnd, i.ipao.clone()))
+                            .collect()
+                    });
+                for (uid, clip, ipao) in embedded_all {
+                    deactivate_rdp_instance(clip, ipao.as_ref());
+                    post_async_modifier_reset_if_needed(hwnd, uid);
                 }
             }
         }
@@ -3174,6 +3574,7 @@ mod tests {
                         last_applied_h: 600,
                         last_applied_scale: 100,
                         last_placed: Some((0, 0, 800, 600, true)),
+                        minimized_hidden: false,
                         on_detached_changed: None,
                     },
                 );
@@ -3188,6 +3589,357 @@ mod tests {
             // Enter & exit detached RDP window
             assert!(set_detached_on_ui_thread(uid, true).expect("detach rdp"));
             assert!(!set_detached_on_ui_thread(uid, false).expect("reattach rdp"));
+
+            destroy_on_ui_thread(uid);
+            let _ = DestroyWindow(main_hwnd);
+        }
+    }
+
+    #[test]
+    fn disable_winit_raw_input_removes_both_keyboard_and_mouse() {
+        use windows::Win32::UI::Input::{GetRegisteredRawInputDevices, RIDEV_DEVNOTIFY};
+        ensure_window_classes();
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let cls = wide_null("FerrumTermRdpClip");
+            let empty = wide_null("");
+            let target = CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(empty.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                200,
+                200,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .expect("raw input test window");
+
+            // Mirror winit 0.30's startup Raw Input Mouse + Keyboard registration
+            let reg = [
+                RAWINPUTDEVICE {
+                    usUsagePage: 0x01,
+                    usUsage: 0x02,
+                    dwFlags: RIDEV_DEVNOTIFY,
+                    hwndTarget: target,
+                },
+                RAWINPUTDEVICE {
+                    usUsagePage: 0x01,
+                    usUsage: 0x06,
+                    dwFlags: RIDEV_DEVNOTIFY,
+                    hwndTarget: target,
+                },
+            ];
+            RegisterRawInputDevices(&reg, std::mem::size_of::<RAWINPUTDEVICE>() as u32)
+                .expect("winit-style raw input registration must succeed");
+
+            disable_winit_raw_input();
+
+            let mut count = 0u32;
+            let _ = GetRegisteredRawInputDevices(
+                None,
+                &mut count,
+                std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+            );
+            let mut list = vec![RAWINPUTDEVICE::default(); count as usize];
+            if count > 0 {
+                let got = GetRegisteredRawInputDevices(
+                    Some(list.as_mut_ptr()),
+                    &mut count,
+                    std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+                );
+                assert_ne!(got, u32::MAX);
+                list.truncate(got as usize);
+            }
+            assert!(
+                !list
+                    .iter()
+                    .any(|d| d.usUsagePage == 0x01 && (d.usUsage == 0x02 || d.usUsage == 0x06)),
+                "Neither HID Mouse (0x01/0x02) nor Keyboard (0x01/0x06) may remain registered after disable_winit_raw_input(), found: {list:?}"
+            );
+
+            let _ = DestroyWindow(target);
+        }
+    }
+
+    #[test]
+    fn apply_rdp_properties_hardens_gaming_and_background_isolation() {
+        let atl = get_atl().expect("atl.dll must load");
+        ensure_window_classes();
+        unsafe {
+            let _ = OleInitialize(None);
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let cls = wide_null("FerrumTermRdpClip");
+            let empty = wide_null("");
+            let host = CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(empty.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                800,
+                600,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .expect("host HWND");
+
+            let prog = wide_null("MsTscAx.MsTscAx.12");
+            let mut cont: *mut c_void = std::ptr::null_mut();
+            let mut ctrl: *mut c_void = std::ptr::null_mut();
+            let hr = (atl.create_control_ex)(
+                prog.as_ptr(),
+                host,
+                std::ptr::null_mut(),
+                &mut cont,
+                &mut ctrl,
+                &GUID::zeroed(),
+                std::ptr::null_mut(),
+            );
+            assert!(hr.is_ok(), "AtlAxCreateControlEx failed: 0x{:08x}", hr.0);
+            if !cont.is_null() {
+                drop(IUnknown::from_raw(cont));
+            }
+            let unk = IUnknown::from_raw(ctrl);
+            let disp: IDispatch = unk.cast().unwrap();
+
+            apply_rdp_properties(
+                &disp,
+                "127.0.0.1",
+                3389,
+                "Administrator",
+                "TestPass123",
+                None,
+                1920,
+                1080,
+                125,
+                2,
+            )
+            .expect("apply_rdp_properties(mode=2)");
+
+            let sec = disp_get_dispatch(&disp, "SecuredSettings3").unwrap();
+            assert_eq!(disp_get_i2(&sec, "KeyboardHookMode").unwrap_or(-1), 2);
+            let adv = disp_get_dispatch(&disp, "AdvancedSettings9").unwrap();
+            assert_eq!(
+                disp_get_i2(&adv, "GrabFocusOnConnect").unwrap_or(-1),
+                0,
+                "GrabFocusOnConnect must be false so background reconnects never steal game focus"
+            );
+            assert_eq!(disp_get_i2(&adv, "RelativeMouseMode").unwrap_or(-1), 0);
+            assert_eq!(disp_get_i2(&adv, "EnableSuperPan").unwrap_or(-1), 0);
+            assert_eq!(disp_get_i2(&adv, "allowBackgroundInput").unwrap_or(-1), 0);
+            assert_eq!(disp_get_i2(&adv, "EnableWindowsKey").unwrap_or(-1), 1);
+            for dev_prop in [
+                "RedirectDevices",
+                "RedirectPOSDevices",
+                "RedirectSmartCards",
+                "RedirectPrinters",
+                "RedirectPorts",
+                "RedirectDrives",
+            ] {
+                assert_eq!(
+                    disp_get_i2(&adv, dev_prop).unwrap_or(-1),
+                    0,
+                    "{dev_prop} must be disabled to prevent background USB/PnP polling"
+                );
+            }
+
+            // Mode 0 ("本机兼容") must also turn off EnableWindowsKey
+            apply_rdp_properties(
+                &disp,
+                "127.0.0.1",
+                3389,
+                "Administrator",
+                "TestPass123",
+                None,
+                1920,
+                1080,
+                125,
+                0,
+            )
+            .expect("apply_rdp_properties(mode=0)");
+            assert_eq!(disp_get_i2(&sec, "KeyboardHookMode").unwrap_or(-1), 0);
+            assert_eq!(disp_get_i2(&adv, "EnableWindowsKey").unwrap_or(-1), 0);
+
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    #[test]
+    fn background_displaychange_and_minimize_suspend_rdp_without_waking_ui() {
+        use std::sync::atomic::AtomicUsize;
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SendMessageW, SIZE_RESTORED};
+
+        let atl = get_atl().expect("atl.dll must load");
+        ensure_window_classes();
+        unsafe {
+            let _ = OleInitialize(None);
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let cls = wide_null("FerrumTermRdpClip");
+            let empty = wide_null("");
+            // Hidden (non-foreground) main_hwnd simulates FerrumTerm sitting behind a local game
+            let main_hwnd = CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(empty.as_ptr()),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                0,
+                0,
+                1024,
+                720,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .expect("main_hwnd");
+
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let wakes_cb = wakes.clone();
+            install_main_window_hook(
+                main_hwnd.0 as isize,
+                Arc::new(move || {
+                    wakes_cb.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+
+            let clip_hwnd = CreateWindowExW(
+                WS_EX_CONTROLPARENT,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(empty.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                0,
+                0,
+                800,
+                600,
+                Some(main_hwnd),
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap();
+            let ax_hwnd = CreateWindowExW(
+                WS_EX_CONTROLPARENT,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(empty.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_TABSTOP,
+                0,
+                0,
+                800,
+                600,
+                Some(clip_hwnd),
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap();
+            let prog = wide_null("MsTscAx.MsTscAx.12");
+            let mut cont: *mut c_void = std::ptr::null_mut();
+            let mut ctrl: *mut c_void = std::ptr::null_mut();
+            let hr = (atl.create_control_ex)(
+                prog.as_ptr(),
+                ax_hwnd,
+                std::ptr::null_mut(),
+                &mut cont,
+                &mut ctrl,
+                &GUID::zeroed(),
+                std::ptr::null_mut(),
+            );
+            assert!(hr.is_ok());
+            if !cont.is_null() {
+                drop(IUnknown::from_raw(cont));
+            }
+            let unk = IUnknown::from_raw(ctrl);
+            let dispatch: IDispatch = unk.cast().unwrap();
+            let ipao: Option<IOleInPlaceActiveObject> = unk.cast().ok();
+
+            let uid = Uuid::new_v4();
+            INSTANCES.with(|cell| {
+                cell.borrow_mut().insert(
+                    uid,
+                    NativeRdpInstance {
+                        main_hwnd,
+                        clip_hwnd,
+                        ax_hwnd,
+                        detached_hwnd: None,
+                        fullscreen_hwnd: None,
+                        fullscreen_bar_hidden: false,
+                        dispatch,
+                        ipao,
+                        title: "BgTest".into(),
+                        host: "127.0.0.1".into(),
+                        port: 3389,
+                        username: "admin".into(),
+                        password: String::new(),
+                        domain: None,
+                        keyboard_hook_mode: 2,
+                        initial_input_focused: false,
+                        last_view_w: 800,
+                        last_view_h: 600,
+                        zoom_percent: 100,
+                        last_applied_w: 800,
+                        last_applied_h: 600,
+                        last_applied_scale: 100,
+                        last_placed: Some((0, 0, 800, 600, true)),
+                        minimized_hidden: false,
+                        on_detached_changed: None,
+                    },
+                );
+            });
+
+            // 1. WM_DISPLAYCHANGE while backgrounded must NOT wake egui / trigger OpenGL SwapBuffers
+            let gen_before = main_window_move_generation();
+            let wakes_before = wakes.load(Ordering::SeqCst);
+            let _ = SendMessageW(main_hwnd, WM_DISPLAYCHANGE, Some(WPARAM(32)), Some(LPARAM(0)));
+            assert!(main_window_move_generation() > gen_before);
+            assert_eq!(
+                wakes.load(Ordering::SeqCst),
+                wakes_before,
+                "Background WM_DISPLAYCHANGE must defer wake until FerrumTerm regains foreground"
+            );
+
+            // 2. WM_ACTIVATE(WA_ACTIVE) flushes deferred wake cleanly
+            let _ = SendMessageW(
+                main_hwnd,
+                WM_ACTIVATE,
+                Some(WPARAM(WA_ACTIVE as usize)),
+                Some(LPARAM(0)),
+            );
+            assert!(
+                wakes.load(Ordering::SeqCst) > wakes_before,
+                "Regaining activation must flush deferred display-change wake"
+            );
+
+            // 3. WM_SIZE(SIZE_MINIMIZED) hides clip_hwnd so mstscax suspends GDI rendering, without waking egui
+            let wakes_before_min = wakes.load(Ordering::SeqCst);
+            let _ = SendMessageW(
+                main_hwnd,
+                WM_SIZE,
+                Some(WPARAM(SIZE_MINIMIZED as usize)),
+                Some(LPARAM(0)),
+            );
+            assert_eq!(wakes.load(Ordering::SeqCst), wakes_before_min);
+            assert!(
+                !IsWindowVisible(clip_hwnd).as_bool(),
+                "clip_hwnd must be hidden on SIZE_MINIMIZED"
+            );
+            assert!(INSTANCES.with(|c| c.borrow().get(&uid).unwrap().minimized_hidden));
+
+            // 4. WM_SIZE(SIZE_RESTORED) restores clip_hwnd cleanly
+            let _ = SendMessageW(
+                main_hwnd,
+                WM_SIZE,
+                Some(WPARAM(SIZE_RESTORED as usize)),
+                Some(LPARAM(0)),
+            );
+            assert!(!INSTANCES.with(|c| c.borrow().get(&uid).unwrap().minimized_hidden));
 
             destroy_on_ui_thread(uid);
             let _ = DestroyWindow(main_hwnd);

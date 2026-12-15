@@ -158,7 +158,7 @@ impl SessionFormState {
             rdp_domain: String::new(),
             rdp_width: "1920".to_string(),
             rdp_height: "1080".to_string(),
-            rdp_keyboard_hook_mode: 1,
+            rdp_keyboard_hook_mode: 2,
             fdp_transport: "ssh_stdio".to_string(),
             fdp_backend: "auto".to_string(),
             fdp_remote_bin: String::new(),
@@ -1242,8 +1242,8 @@ fn render_session_form(
 
                 ui.label("远程快捷键:");
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut form.rdp_keyboard_hook_mode, 1, "全远程 (推荐)");
-                    ui.selectable_value(&mut form.rdp_keyboard_hook_mode, 2, "仅全屏远程");
+                    ui.selectable_value(&mut form.rdp_keyboard_hook_mode, 2, "仅全屏远程 (推荐)");
+                    ui.selectable_value(&mut form.rdp_keyboard_hook_mode, 1, "全远程");
                     ui.selectable_value(&mut form.rdp_keyboard_hook_mode, 0, "本机兼容");
                 });
                 ui.end_row();

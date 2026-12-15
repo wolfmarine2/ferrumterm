@@ -983,6 +983,7 @@ impl SessionManager {
                 let x11_port = self.x11_status.port;
                 let ev_tx = self.event_tx.clone();
                 let ctx = self.ctx.clone();
+                let main_hwnd = self.main_hwnd;
 
                 self.rt.spawn(async move {
                     let (out_tx, mut out_rx) = tokio_mpsc::channel::<Vec<u8>>(256);
@@ -1002,7 +1003,14 @@ impl SessionManager {
                                 bytes: processed.bytes,
                                 detected_cwd: processed.detected_cwd,
                             });
-                            ctx_out.request_repaint();
+                            #[cfg(windows)]
+                            let skip_repaint =
+                                proto_rdp::native_win::is_window_minimized_on_ui_thread(main_hwnd);
+                            #[cfg(not(windows))]
+                            let skip_repaint = false;
+                            if !skip_repaint {
+                                ctx_out.request_repaint();
+                            }
                         }
                     });
 
@@ -1014,7 +1022,16 @@ impl SessionManager {
                                 runtime_id: id,
                                 metrics: m,
                             });
-                            ctx_mon.request_repaint();
+                            // Avoid triggering background OpenGL SwapBuffers every 2s while a
+                            // local 3D game is running in the foreground; metrics drain on focus.
+                            #[cfg(windows)]
+                            let should_repaint =
+                                proto_rdp::native_win::is_window_foreground_on_ui_thread(main_hwnd);
+                            #[cfg(not(windows))]
+                            let should_repaint = true;
+                            if should_repaint {
+                                ctx_mon.request_repaint();
+                            }
                         }
                     });
 
