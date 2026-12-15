@@ -2,6 +2,18 @@
 
 All notable changes to **FerrumTerm** are documented in this file.
 
+## [0.1.16] - 2026-12-15
+
+### Fixed
+- **RDP 连接导致本机鼠标卡死 / 玩游戏突然卡顿**：彻底解决嵌入式 `mstscax.dll` 在 Windows 本地与游戏并发时的输入与渲染干扰。
+  - 同时注销 winit 未使用的键盘（`0x01/0x06`）与鼠标（`0x01/0x02`）Raw Input 注册，避免 1000Hz–8000Hz 高回报率游戏鼠标触发 `WM_INPUT` / OpenGL 重绘风暴及与 `mstscax` 冲突。
+  - 所有 `OnFrameWindowActivate(true)` / `SetFocus(IHWindowClass)` 严格限制仅在宿主窗口位于非最小化前台时执行；失焦（`WM_ACTIVATE(WA_INACTIVE)` / `WM_ACTIVATEAPP(FALSE)`）强制释放 `IHWindowClass` 焦点确保 `mstscax` 立即卸载全局 `WH_KEYBOARD_LL` 钩子，修饰键复位改为仅按住修饰键时异步触发。
+  - 关闭 `GrabFocusOnConnect`、`RelativeMouseMode`、`EnableSuperPan` 及未使用的 USB/PnP/SmartCard/打印机/串口/磁盘重定向，启用 `RemoteDesktop_SuppressWhenMinimized = 2`，默认 `KeyboardHookMode` 调整为 `2`（仅全屏远程，与系统 `mstsc.exe` 一致）。
+  - 后台/最小化期间延迟处理游戏触发的 `WM_DISPLAYCHANGE` 与自动适配分辨率，最小化时隐藏 `clip_hwnd` 暂停 GDI 渲染，移除同步 `RDW_UPDATENOW` 阻塞，并跳过非前台 SSH 监控的后台 OpenGL 重绘。
+- **SSH 终端 `Ctrl` / `Shift` / `Alt` 组合键失效**：
+  - 将终端自定义 `focus_id` 注册进 egui `used_ids`（`ui.interact(rect, focus_id, ...)`），防止 egui 0.38 每帧清除焦点导致所有按键事件丢失。
+  - 补全 `Ctrl+A..Z`、`Ctrl+[@\[\\\]^_]`、`Ctrl+Space`、`Ctrl+Shift+C/V`、`Shift+Tab`（`ESC [ Z`）、`Alt+字符` 及完整 xterm 修饰键编码（方向键 / Home / End / Insert / Delete / PageUp / PageDown / F1–F12），并禁用 `zoom_with_keyboard` 避免 `Ctrl+-` / `Ctrl+0` 缩放窗口。
+
 ## [0.1.15] - 2026-12-10
 
 ### Fixed
