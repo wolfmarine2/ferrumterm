@@ -231,6 +231,15 @@ pub fn render_graphical_pane(
                                 {
                                     fdp.quality = next_q;
                                     fdp.lossless_text = next_lossless;
+                                    fdp.throttle
+                                        .quality
+                                        .store(fdp.quality, std::sync::atomic::Ordering::Relaxed);
+                                    fdp.throttle
+                                        .lossless_text
+                                        .store(fdp.lossless_text, std::sync::atomic::Ordering::Relaxed);
+                                    fdp.throttle
+                                        .server_throttled
+                                        .store(false, std::sync::atomic::Ordering::SeqCst);
                                     pending_fdp_cmds.push(FdpInputCmd::QualityHint(QualityHint {
                                         target_fps: fdp.target_fps,
                                         quality: fdp.quality,
@@ -253,6 +262,12 @@ pub fn render_graphical_pane(
                                     .clicked()
                                 {
                                     fdp.target_fps = next_fps;
+                                    fdp.throttle
+                                        .target_fps
+                                        .store(fdp.target_fps, std::sync::atomic::Ordering::Relaxed);
+                                    fdp.throttle
+                                        .server_throttled
+                                        .store(false, std::sync::atomic::Ordering::SeqCst);
                                     pending_fdp_cmds.push(FdpInputCmd::QualityHint(QualityHint {
                                         target_fps: fdp.target_fps,
                                         quality: fdp.quality,
@@ -887,7 +902,9 @@ pub fn render_graphical_pane(
     // Left behind only when the renderer has no GL context for a native upload.
     gfx.blit_pending_video();
 
-    if gfx.dirty || gfx.texture.is_none() {
+    // Skip allocating/uploading the fallback tile texture when H.264 native video is active
+    // (saves a full 33 MiB GPU texture allocation + upload at 4K!).
+    if !gfx.show_video && (gfx.dirty || gfx.texture.is_none()) {
         let fb_w = gfx.width as usize;
         let fb_h = gfx.height as usize;
         let make_image = |size: [usize; 2], bytes: &[u8]| {
@@ -988,7 +1005,7 @@ pub fn render_graphical_pane(
     // Video frames live in their own native texture, tiles in egui's; whichever produced the
     // last frame is the one on screen.
     let full_uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-    let (texture_id, uv) = match gfx.video.as_ref().filter(|_| gfx.show_video) {
+    let (texture_id, uv) = match gfx.active_video().filter(|_| gfx.show_video) {
         Some(video) => (
             Some(video.id()),
             video.uv_rect(gfx.width.max(1), gfx.height.max(1)),

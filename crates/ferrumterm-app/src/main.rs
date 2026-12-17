@@ -57,6 +57,61 @@ struct ToastMsg {
     expires_at: Instant,
 }
 
+/// Software OpenGL frame pacer that prevents uncapped 500–5,000 FPS GPU meltdowns when
+/// NVIDIA Control Panel overrides VSync Off or on 240–360 Hz displays with high-polling mice.
+/// Adds zero latency on normal VSync-ON displays, single clicks/keypresses, or window drags.
+#[derive(Default)]
+struct FramePacer {
+    last_frame_at: Option<Instant>,
+}
+
+impl FramePacer {
+    /// Compute the target minimum frame interval for the current window and remote session state.
+    fn target_interval(focused: bool, minimized: bool, active_fdp_fps: Option<u16>) -> Duration {
+        if minimized {
+            return Duration::from_millis(100);
+        }
+        if !focused {
+            // Unfocused visible window (e.g. second monitor while gaming): cap to 30 FPS.
+            return Duration::from_micros(33_333);
+        }
+        if let Some(fps) = active_fdp_fps {
+            let clamped = fps.clamp(60, proto_fdp::FDP_MAX_FPS);
+            return Duration::from_micros(1_000_000 / u64::from(clamped));
+        }
+        // Focused normal UI / SSH / RDP / VNC: cap to 60 FPS.
+        Duration::from_micros(16_667)
+    }
+
+    fn sleep_duration_for(
+        &self,
+        now: Instant,
+        min_interval: Duration,
+        has_urgent_input: bool,
+        in_sizemove: bool,
+    ) -> Option<Duration> {
+        if has_urgent_input || in_sizemove {
+            return None;
+        }
+        let prev = self.last_frame_at?;
+        let elapsed = now.saturating_duration_since(prev);
+        if elapsed < min_interval {
+            Some((min_interval - elapsed).min(Duration::from_millis(33)))
+        } else {
+            None
+        }
+    }
+
+    fn pace(&mut self, min_interval: Duration, has_urgent_input: bool, in_sizemove: bool) {
+        let now = Instant::now();
+        if let Some(wait) = self.sleep_duration_for(now, min_interval, has_urgent_input, in_sizemove)
+        {
+            std::thread::sleep(wait);
+        }
+        self.last_frame_at = Some(Instant::now());
+    }
+}
+
 struct FerrumTermApp {
     mgr: SessionManager,
     // Persisted catalog state (loaded from SQLite VaultStore)
@@ -88,6 +143,10 @@ struct FerrumTermApp {
     last_central_phys: (i32, i32, i32, i32),
     /// Native GL textures of closed video tabs, handed to the next one that needs them.
     video_textures: session_mgr::VideoTexturePool,
+    /// Async PBO ring + sub-rect scratch shared across active FerrumDesk video tabs.
+    video_uploader: session_mgr::VideoUploader,
+    /// Guards against uncapped OpenGL swap loops when VSync is disabled in GPU driver settings.
+    frame_pacer: FramePacer,
     pending_focus_tab: Option<Uuid>,
 }
 
@@ -145,21 +204,96 @@ impl FerrumTermApp {
             is_fullscreen: false,
             last_central_phys: (340, 96, 1200, 760),
             video_textures: session_mgr::VideoTexturePool::default(),
+            video_uploader: session_mgr::VideoUploader::default(),
+            frame_pacer: FramePacer::default(),
             pending_focus_tab: None,
         }
     }
 
+    /// Synchronize the shared visible-tab set with background event pumps and automatically
+    /// drop hidden/minimized FerrumDesk sessions to 2 FPS (restoring full FPS + keyframe the
+    /// instant they become visible again).
+    fn sync_visibility_and_fdp_throttling(&mut self) {
+        let count = self.active_pane_count();
+        let visible_ids: Vec<Uuid> = self.panes[..count].iter().flatten().copied().collect();
+        self.mgr.visibility.set_visible_tabs(visible_ids.iter().copied());
+
+        let minimized = self.mgr.visibility.is_minimized();
+        let now = Instant::now();
+        for tab in self.tabs.values_mut() {
+            if tab.protocol != ProtocolKind::FerrumDesk || tab.status != SessionStatus::Active {
+                continue;
+            }
+            let Some(fdp) = tab.fdp.as_mut() else {
+                continue;
+            };
+            let is_vis = !minimized && visible_ids.contains(&tab.id);
+            if is_vis {
+                fdp.hidden_since = None;
+                fdp.throttle.restore_if_throttled();
+            } else {
+                let since = *fdp.hidden_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= Duration::from_millis(1500) {
+                    fdp.throttle.throttle_if_needed();
+                }
+            }
+        }
+    }
+
+    /// Highest target FPS among currently visible active FerrumDesk tabs, if any.
+    fn active_visible_fdp_fps(&self) -> Option<u16> {
+        let count = self.active_pane_count();
+        self.panes[..count]
+            .iter()
+            .flatten()
+            .filter_map(|id| self.tabs.get(id))
+            .filter(|t| t.protocol == ProtocolKind::FerrumDesk && t.status == SessionStatus::Active)
+            .filter_map(|t| t.fdp.as_ref().map(|f| f.target_fps))
+            .max()
+    }
+
+    /// Pace back-to-back OpenGL frames if a driver VSync override or high-polling mouse drives
+    /// swaps faster than the active refresh ceiling.
+    fn pace_frame(&mut self, ctx: &egui::Context) {
+        let minimized = self.mgr.visibility.is_minimized();
+        let focused = self.mgr.visibility.is_foreground();
+        #[cfg(windows)]
+        let in_sizemove = proto_rdp::native_win::is_main_window_in_sizemove();
+        #[cfg(not(windows))]
+        let in_sizemove = false;
+
+        let has_urgent_input = ctx.input(|i| {
+            i.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::Key { .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::PointerButton { .. }
+                        | egui::Event::MouseWheel { .. }
+                )
+            })
+        });
+        let active_fdp_fps = if focused && !minimized {
+            self.active_visible_fdp_fps()
+        } else {
+            None
+        };
+        let min_interval = FramePacer::target_interval(focused, minimized, active_fdp_fps);
+        self.frame_pacer
+            .pace(min_interval, has_urgent_input, in_sizemove);
+    }
+
     /// Upload every decoded FerrumDesk video frame that arrived since the last pass straight
-    /// from the reader's buffer into its tab's native GL texture.
-    ///
-    /// The frames were already decoded into pooled buffers on the reader thread; going through
-    /// egui's `ColorImage` instead would cost the UI thread a 2 ms copy plus about 8 ms for a
-    /// fresh 31 MiB allocation, page faults and conversion on every 4K frame.
+    /// from the reader's buffer into its tab's inactive double-buffered native GL texture via
+    /// async PBO sub-rect upload.
     fn upload_video_frames(&mut self, frame: &mut eframe::Frame) {
+        if self.mgr.visibility.is_minimized() {
+            return;
+        }
         // Only tabs that are on screen get GPU time; a hidden tab keeps its newest frame until
         // it is shown again.
-        let pending: Vec<Uuid> = self
-            .panes
+        let count = self.active_pane_count();
+        let pending: Vec<Uuid> = self.panes[..count]
             .iter()
             .flatten()
             .filter(|id| {
@@ -183,7 +317,7 @@ impl FerrumTermApp {
             let Some(gfx) = self.tabs.get_mut(&id).and_then(|tab| tab.gfx.as_mut()) else {
                 continue;
             };
-            gfx.upload_video(&gl, &pool, &mut |width, height| {
+            gfx.upload_video(&gl, &pool, &mut self.video_uploader, &mut |width, height| {
                 let native = session_mgr::create_video_texture(&gl, width, height)?;
                 Some((frame.register_native_glow_texture(native), native))
             });
@@ -511,12 +645,14 @@ impl FerrumTermApp {
                     width,
                     height,
                     frame,
+                    dirty_rect,
                 } => {
                     if let Some(tab) = self.tabs.get_mut(&runtime_id) {
                         if let Some(gfx) = tab.gfx.as_mut() {
                             // Kept for the GPU upload in `upload_video_frames`. A frame that has
-                            // not been uploaded yet is replaced, which returns its buffer.
-                            gfx.set_video_frame(width, height, frame);
+                            // not been uploaded yet is replaced, unioning its dirty rect and
+                            // returning its buffer.
+                            gfx.set_video_frame(width, height, frame, dirty_rect);
                         }
                         if width > 0 && height > 0 {
                             if let Some(rdp) = tab.rdp.as_mut() {
@@ -1631,7 +1767,8 @@ impl eframe::App for FerrumTermApp {
             self.set_fullscreen(&ctx, next);
         }
 
-        // 1. Drain async backend events (PTY/SSH/RDP/VNC/SFTP/Monitor/Tunnels)
+        // 1. Update visibility/throttling & drain async backend events (PTY/SSH/RDP/VNC/SFTP/Monitor/Tunnels)
+        self.sync_visibility_and_fdp_throttling();
         self.drain_events();
         // Decoded FerrumDesk frames go to the GPU before the UI pass that paints them.
         self.upload_video_frames(frame);
@@ -2334,11 +2471,67 @@ impl eframe::App for FerrumTermApp {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
         }
+
+        // 9. Enforce frame-rate ceiling against NVIDIA VSync-Off overrides & high-Hz mouse storms
+        self.pace_frame(&ctx);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            self.video_uploader.destroy(gl);
+        }
         let tabs: Vec<RuntimeTab> = self.tabs.drain().map(|(_, v)| v).collect();
         self.mgr.shutdown_all(&tabs);
+    }
+}
+
+#[cfg(test)]
+mod frame_pacer_tests {
+    use super::*;
+
+    #[test]
+    fn frame_pacer_caps_unfocused_and_high_refresh_correctly() {
+        assert_eq!(
+            FramePacer::target_interval(true, false, None),
+            Duration::from_micros(16_667)
+        );
+        assert_eq!(
+            FramePacer::target_interval(false, false, Some(160)),
+            Duration::from_micros(33_333),
+            "unfocused visible window must cap to 30 FPS even with a 160 FPS FDP tab"
+        );
+        assert_eq!(
+            FramePacer::target_interval(true, true, Some(160)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            FramePacer::target_interval(true, false, Some(160)),
+            Duration::from_micros(1_000_000 / 160)
+        );
+
+        let t0 = Instant::now();
+        let pacer = FramePacer {
+            last_frame_at: Some(t0),
+        };
+        let fast = t0 + Duration::from_millis(1);
+        assert!(
+            pacer
+                .sleep_duration_for(fast, Duration::from_millis(16), false, false)
+                .is_some(),
+            "back-to-back <16ms frames must be paced when VSync is bypassed"
+        );
+        assert!(
+            pacer
+                .sleep_duration_for(fast, Duration::from_millis(16), true, false)
+                .is_none(),
+            "urgent clicks/keypresses must bypass pacing with 0ms latency"
+        );
+        assert!(
+            pacer
+                .sleep_duration_for(fast, Duration::from_millis(16), false, true)
+                .is_none(),
+            "live window resize/drag must bypass pacing"
+        );
     }
 }
 

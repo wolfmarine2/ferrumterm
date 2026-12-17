@@ -486,6 +486,8 @@ impl VncSessionHandle {
         tokio::spawn(async move {
             let mut full_fb = vec![0u8; (width as usize) * (height as usize) * 4];
             let mut err_msg = None;
+            let mut last_req_sent = std::time::Instant::now();
+            const VNC_MIN_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
             loop {
                 let msg_type = match reader.read_u8().await {
@@ -527,39 +529,50 @@ impl VncSessionHandle {
                                     for px in data.chunks_exact_mut(4) {
                                         px[3] = 255;
                                     }
-                                    blit_rect(&mut full_fb, width, rx, ry, rw, rh, &data);
-                                    let _ = frame_tx
-                                        .send(GfxRectUpdate {
-                                            x: rx,
-                                            y: ry,
-                                            width: rw,
-                                            height: rh,
-                                            desktop_w: width,
-                                            desktop_h: height,
-                                            rgba: data,
-                                        })
-                                        .await;
+                                    if rw > 0 && rh > 0 {
+                                        blit_rect(&mut full_fb, width, rx, ry, rw, rh, &data);
+                                        let _ = frame_tx
+                                            .send(GfxRectUpdate {
+                                                x: rx,
+                                                y: ry,
+                                                width: rw,
+                                                height: rh,
+                                                desktop_w: width,
+                                                desktop_h: height,
+                                                rgba: data,
+                                            })
+                                            .await;
+                                    }
                                 }
                                 1 => {
                                     // CopyRect
                                     let sx = match reader.read_u16().await { Ok(v) => v, Err(_) => break };
                                     let sy = match reader.read_u16().await { Ok(v) => v, Err(_) => break };
-                                    let copied = copy_rect(&mut full_fb, width, sx, sy, rx, ry, rw, rh);
-                                    let _ = frame_tx
-                                        .send(GfxRectUpdate {
-                                            x: rx,
-                                            y: ry,
-                                            width: rw,
-                                            height: rh,
-                                            desktop_w: width,
-                                            desktop_h: height,
-                                            rgba: copied,
-                                        })
-                                        .await;
+                                    if rw > 0 && rh > 0 {
+                                        let copied = copy_rect(&mut full_fb, width, sx, sy, rx, ry, rw, rh);
+                                        let _ = frame_tx
+                                            .send(GfxRectUpdate {
+                                                x: rx,
+                                                y: ry,
+                                                width: rw,
+                                                height: rh,
+                                                desktop_w: width,
+                                                desktop_h: height,
+                                                rgba: copied,
+                                            })
+                                            .await;
+                                    }
                                 }
                                 _ => break,
                             }
                         }
+                        // Cap incremental update requests to ~60 FPS so LAN/localhost VNC servers
+                        // cannot spin the client OpenGL pipeline at hundreds of FPS.
+                        let elapsed = last_req_sent.elapsed();
+                        if elapsed < VNC_MIN_FRAME_INTERVAL {
+                            tokio::time::sleep(VNC_MIN_FRAME_INTERVAL - elapsed).await;
+                        }
+                        last_req_sent = std::time::Instant::now();
                         let _ = req_tx.send(fb_update_req(true, 0, 0, width, height)).await;
                     }
                     1 => {

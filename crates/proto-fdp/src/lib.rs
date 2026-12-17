@@ -55,36 +55,40 @@ pub struct FdpFramePool {
 }
 
 impl FdpFramePool {
-    /// One buffer being decoded, one on its way to the UI, one being uploaded, one in between.
-    const MAX_SPARE: usize = 4;
+    /// One buffer being decoded, one retained as previous frame for dirty-rect diffing, one in
+    /// flight to the UI, one pending GPU upload, and one spare so steady-state never reallocates.
+    const MAX_SPARE: usize = 5;
 
-    /// Wrap `pixels` as a frame of this pool, so that it is recycled when dropped.
+    /// Wrap `pixels` as a shared frame of this pool, so that its buffer is recycled once the last
+    /// clone is dropped.
     pub fn frame(self: &Arc<Self>, pixels: Vec<u8>) -> FdpFrame {
-        FdpFrame {
+        FdpFrame(Arc::new(FdpFrameInner {
             pixels,
             pool: Arc::clone(self),
-        }
+        }))
     }
 
-    fn take(self: &Arc<Self>) -> FdpFrame {
+    fn take_mut(self: &Arc<Self>) -> FdpFrameMut {
         let pixels = self
             .spare
             .lock()
             .ok()
             .and_then(|mut spare| spare.pop())
             .unwrap_or_default();
-        self.frame(pixels)
+        FdpFrameMut {
+            pixels,
+            pool: Arc::clone(self),
+        }
     }
 }
 
-/// One decoded RGBA frame borrowed from its session's [`FdpFramePool`]; dropping it returns it.
 #[derive(Debug)]
-pub struct FdpFrame {
-    pub pixels: Vec<u8>,
+struct FdpFrameInner {
+    pixels: Vec<u8>,
     pool: Arc<FdpFramePool>,
 }
 
-impl Drop for FdpFrame {
+impl Drop for FdpFrameInner {
     fn drop(&mut self) {
         // A poisoned lock means another thread panicked while recycling. Leaking this one
         // buffer is better than spreading that panic into whatever drops the frame.
@@ -96,22 +100,254 @@ impl Drop for FdpFrame {
     }
 }
 
-/// Keep only the newest video frame of `batch`, dropping the older ones.
+/// Exclusive writable frame buffer used on the decoder thread before freezing into [`FdpFrame`].
+struct FdpFrameMut {
+    pixels: Vec<u8>,
+    pool: Arc<FdpFramePool>,
+}
+
+impl FdpFrameMut {
+    fn into_shared(mut self) -> FdpFrame {
+        let pixels = std::mem::take(&mut self.pixels);
+        let pool = Arc::clone(&self.pool);
+        FdpFrame(Arc::new(FdpFrameInner { pixels, pool }))
+    }
+}
+
+impl Drop for FdpFrameMut {
+    fn drop(&mut self) {
+        if !self.pixels.is_empty() {
+            if let Ok(mut spare) = self.pool.spare.lock() {
+                if spare.len() < FdpFramePool::MAX_SPARE {
+                    spare.push(std::mem::take(&mut self.pixels));
+                }
+            }
+        }
+    }
+}
+
+/// One decoded RGBA frame borrowed from its session's [`FdpFramePool`]; cheaply cloneable so the
+/// reader can keep a reference for dirty-rect diffing without copying 33 MiB per 4K frame.
+/// Dropping the last clone returns the buffer to the pool.
+#[derive(Debug, Clone)]
+pub struct FdpFrame(Arc<FdpFrameInner>);
+
+impl FdpFrame {
+    /// Tightly packed RGBA8888 pixels for this frame.
+    #[inline]
+    pub fn pixels(&self) -> &[u8] {
+        &self.0.pixels
+    }
+}
+
+/// Rectangular pixel region that changed between two consecutive decoded video frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoDirtyRect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl VideoDirtyRect {
+    #[inline]
+    pub fn full(width: u16, height: u16) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    #[inline]
+    pub fn union(self, other: Self) -> Self {
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = self
+            .x
+            .saturating_add(self.width)
+            .max(other.x.saturating_add(other.width));
+        let y1 = self
+            .y
+            .saturating_add(self.height)
+            .max(other.y.saturating_add(other.height));
+        Self {
+            x: x0,
+            y: y0,
+            width: x1.saturating_sub(x0),
+            height: y1.saturating_sub(y0),
+        }
+    }
+
+    #[inline]
+    pub fn area(self) -> usize {
+        usize::from(self.width) * usize::from(self.height)
+    }
+}
+
+/// Compute the tight bounding rectangle of pixels that changed between `prev` and `curr`
+/// (`width`×`height` RGBA8888).
+///
+/// Returns `None` when the two frames are byte-identical so the caller can drop redundant static
+/// video frames without waking the UI thread or touching the GPU.
+pub fn compute_rgba_dirty_rect(
+    prev: &[u8],
+    curr: &[u8],
+    width: u16,
+    height: u16,
+) -> Option<VideoDirtyRect> {
+    let w = usize::from(width);
+    let h = usize::from(height);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let stride = w * 4;
+    let expected = stride * h;
+    if prev.len() != expected || curr.len() != expected {
+        return Some(VideoDirtyRect::full(width, height));
+    }
+
+    // Fast top-down scan using slice inequality (LLVM lowers `&[u8] == &[u8]` to SIMD memcmp).
+    let mut y0 = 0usize;
+    while y0 < h {
+        let off = y0 * stride;
+        if prev[off..off + stride] != curr[off..off + stride] {
+            break;
+        }
+        y0 += 1;
+    }
+    if y0 == h {
+        return None;
+    }
+
+    // Bottom-up scan to tighten the bottom edge.
+    let mut y1 = h - 1;
+    while y1 > y0 {
+        let off = y1 * stride;
+        if prev[off..off + stride] != curr[off..off + stride] {
+            break;
+        }
+        y1 -= 1;
+    }
+
+    // Tighten left/right bounds across only the rows that changed, scanning in 64-byte (16 px)
+    // blocks first so unchanged horizontal margins stay at full memory bandwidth.
+    const BLOCK_BYTES: usize = 64;
+    let mut min_x = w;
+    let mut max_x_excl = 0usize;
+
+    for y in y0..=y1 {
+        let off = y * stride;
+        let pr = &prev[off..off + stride];
+        let cr = &curr[off..off + stride];
+        if pr == cr {
+            continue;
+        }
+
+        if min_x > 0 {
+            let limit_bytes = min_x * 4;
+            let mut b = 0usize;
+            while b + BLOCK_BYTES <= limit_bytes
+                && pr[b..b + BLOCK_BYTES] == cr[b..b + BLOCK_BYTES]
+            {
+                b += BLOCK_BYTES;
+            }
+            while b + 4 <= limit_bytes && pr[b..b + 4] == cr[b..b + 4] {
+                b += 4;
+            }
+            min_x = min_x.min(b / 4);
+        }
+
+        if max_x_excl < w {
+            let floor_bytes = max_x_excl * 4;
+            let mut b = stride;
+            while b >= floor_bytes + BLOCK_BYTES
+                && pr[b - BLOCK_BYTES..b] == cr[b - BLOCK_BYTES..b]
+            {
+                b -= BLOCK_BYTES;
+            }
+            while b >= floor_bytes + 4 && pr[b - 4..b] == cr[b - 4..b] {
+                b -= 4;
+            }
+            max_x_excl = max_x_excl.max(b / 4);
+        }
+
+        if min_x == 0 && max_x_excl == w {
+            break;
+        }
+    }
+
+    if min_x >= max_x_excl {
+        return None;
+    }
+
+    Some(VideoDirtyRect {
+        x: min_x as u16,
+        y: y0 as u16,
+        width: (max_x_excl - min_x) as u16,
+        height: (y1 - y0 + 1) as u16,
+    })
+}
+
+/// Merge two optional dirty rects (where `None` means a full-frame upload is required).
+#[inline]
+pub fn merge_video_dirty_rects(
+    a: Option<VideoDirtyRect>,
+    b: Option<VideoDirtyRect>,
+) -> Option<VideoDirtyRect> {
+    match (a, b) {
+        (Some(ra), Some(rb)) => Some(ra.union(rb)),
+        _ => None,
+    }
+}
+
+/// Keep only the newest video frame of `batch`, dropping the older ones while unioning their
+/// dirty rectangles into the surviving frame so partial GPU uploads never leave stale pixels.
 ///
 /// The UI can show a single frame per pass, so when frames have queued up behind one another
 /// (slow repaint, hidden window, a stream faster than the display) forwarding all of them adds
 /// latency without adding anything to look at. Dropped frames return their buffers to the pool.
 /// Every other event is passed through unchanged, in order.
-pub fn newest_video_only(batch: Vec<FdpClientEvent>) -> impl Iterator<Item = FdpClientEvent> {
+pub fn newest_video_only(mut batch: Vec<FdpClientEvent>) -> impl Iterator<Item = FdpClientEvent> {
     let newest = batch
         .iter()
-        .rposition(|ev| matches!(ev, FdpClientEvent::VideoFrame { .. }))
-        .unwrap_or(usize::MAX);
+        .rposition(|ev| matches!(ev, FdpClientEvent::VideoFrame { .. }));
+    if let Some(newest_idx) = newest {
+        let (target_w, target_h, mut merged_dirty) = match &batch[newest_idx] {
+            FdpClientEvent::VideoFrame {
+                width,
+                height,
+                dirty_rect,
+                ..
+            } => (*width, *height, *dirty_rect),
+            _ => unreachable!(),
+        };
+        for ev in &batch[..newest_idx] {
+            if let FdpClientEvent::VideoFrame {
+                width,
+                height,
+                dirty_rect,
+                ..
+            } = ev
+            {
+                if (*width, *height) != (target_w, target_h) {
+                    merged_dirty = None;
+                } else {
+                    merged_dirty = merge_video_dirty_rects(merged_dirty, *dirty_rect);
+                }
+            }
+        }
+        if let FdpClientEvent::VideoFrame { dirty_rect, .. } = &mut batch[newest_idx] {
+            *dirty_rect = merged_dirty;
+        }
+    }
+    let keep_idx = newest.unwrap_or(usize::MAX);
     batch
         .into_iter()
         .enumerate()
         .filter_map(move |(index, ev)| match ev {
-            FdpClientEvent::VideoFrame { .. } if index != newest => None,
+            FdpClientEvent::VideoFrame { .. } if index != keep_idx => None,
             ev => Some(ev),
         })
 }
@@ -127,12 +363,15 @@ pub enum FdpClientEvent {
         tiles: Vec<FdpTileRect>,
     },
     /// Decoded H.264 whole frame, ready for the GPU. `frame` belongs to the session's frame
-    /// pool and goes back to it as soon as it is dropped.
+    /// pool and goes back to it as soon as the last reference is dropped.
+    /// `dirty_rect` is `Some(r)` when only region `r` changed relative to the previous emitted
+    /// video frame, or `None` when a full-frame GPU upload is required.
     VideoFrame {
         display_id: u32,
         width: u16,
         height: u16,
         frame: FdpFrame,
+        dirty_rect: Option<VideoDirtyRect>,
     },
     Cursor(CursorUpdate),
     Topology(DisplayTopology),
@@ -568,10 +807,12 @@ impl FdpSessionHandle {
             let mut close_err: Option<String> = None;
             let mut h264_decoder = H264Decoder::new();
             let frame_pool = Arc::new(FdpFramePool::default());
+            let mut prev_video: Option<(u16, u16, FdpFrame)> = None;
 
             loop {
                 match read_message(&mut reader).await {
                     Ok(FdpMessage::FrameUpdate(update)) => {
+                        prev_video = None;
                         let t0 = Instant::now();
                         // Decode tiles in parallel: at 4K a full-frame update carries ~1400 JPEG
                         // tiles, and serial decoding cost ~70 ms/frame — the dominant reason for
@@ -633,7 +874,7 @@ impl FdpSessionHandle {
                     Ok(FdpMessage::VideoFrame(vf)) => {
                         let t0 = Instant::now();
                         // Decode into a pooled buffer that travels to the UI thread as is.
-                        let mut frame = frame_pool.take();
+                        let mut frame = frame_pool.take_mut();
                         match h264_decoder.decode_into(&vf.data, &mut frame.pixels) {
                             Ok(Some((w, h))) => {
                                 let decode_us =
@@ -644,12 +885,39 @@ impl FdpSessionHandle {
                                         decode_time_us: decode_us,
                                     }))
                                     .await;
+
+                                // Compare against the last emitted frame: ferrumd's H.264 loop
+                                // streams continuously even when the desktop is static, so
+                                // skipping byte-identical frames keeps GPU usage at 0% on idle
+                                // and computing the tight dirty rect cuts cursor/typing GPU
+                                // uploads from 33 MiB down to a few kilobytes.
+                                let dirty_rect = match &prev_video {
+                                    Some((pw, ph, prev)) if *pw == w && *ph == h => {
+                                        match compute_rgba_dirty_rect(
+                                            prev.pixels(),
+                                            &frame.pixels,
+                                            w,
+                                            h,
+                                        ) {
+                                            Some(rect) => Some(rect),
+                                            None => {
+                                                // Static screen: return buffer to pool without
+                                                // waking the UI thread or touching OpenGL.
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    _ => None,
+                                };
+                                let shared = frame.into_shared();
+                                prev_video = Some((w, h, shared.clone()));
                                 if event_tx
                                     .send(FdpClientEvent::VideoFrame {
                                         display_id: vf.display_id,
                                         width: w,
                                         height: h,
-                                        frame,
+                                        frame: shared,
+                                        dirty_rect,
                                     })
                                     .await
                                     .is_err()
@@ -771,6 +1039,10 @@ impl FdpSessionHandle {
 
     pub fn try_send(&self, cmd: FdpInputCmd) {
         let _ = self.cmd_tx.try_send(cmd);
+    }
+
+    pub fn command_sender(&self) -> mpsc::Sender<FdpInputCmd> {
+        self.cmd_tx.clone()
     }
 
     pub fn close(&self) {
@@ -1212,24 +1484,46 @@ mod tests {
     #[test]
     fn only_the_newest_video_frame_is_forwarded_and_older_buffers_return_to_the_pool() {
         let pool = Arc::new(FdpFramePool::default());
-        let video = |len: usize| FdpClientEvent::VideoFrame {
+        let video = |len: usize, dirty_rect: Option<VideoDirtyRect>| FdpClientEvent::VideoFrame {
             display_id: 0,
             width: 640,
             height: 360,
-            frame: FdpFrame {
-                pixels: vec![7u8; len],
-                pool: Arc::clone(&pool),
-            },
+            frame: pool.frame(vec![7u8; len]),
+            dirty_rect,
         };
         let notice = |message: &str| FdpClientEvent::Notice {
             fatal: false,
             message: message.into(),
         };
         let batch = vec![
-            video(1000),
+            video(
+                1000,
+                Some(VideoDirtyRect {
+                    x: 10,
+                    y: 20,
+                    width: 30,
+                    height: 40,
+                }),
+            ),
             notice("a"),
-            video(2000),
-            video(3000),
+            video(
+                2000,
+                Some(VideoDirtyRect {
+                    x: 100,
+                    y: 50,
+                    width: 20,
+                    height: 25,
+                }),
+            ),
+            video(
+                3000,
+                Some(VideoDirtyRect {
+                    x: 50,
+                    y: 10,
+                    width: 10,
+                    height: 15,
+                }),
+            ),
             notice("b"),
         ];
 
@@ -1237,18 +1531,58 @@ mod tests {
         assert_eq!(kept.len(), 3, "two older frames must be dropped");
         assert!(matches!(&kept[0], FdpClientEvent::Notice { message, .. } if message == "a"));
         match &kept[1] {
-            FdpClientEvent::VideoFrame { frame, .. } => {
-                assert_eq!(frame.pixels.len(), 3000, "the newest frame must survive");
+            FdpClientEvent::VideoFrame {
+                frame, dirty_rect, ..
+            } => {
+                assert_eq!(frame.pixels().len(), 3000, "the newest frame must survive");
+                assert_eq!(
+                    *dirty_rect,
+                    Some(VideoDirtyRect {
+                        x: 10,
+                        y: 10,
+                        width: 110,
+                        height: 65,
+                    }),
+                    "dropped frames' dirty rects must union into the surviving frame"
+                );
             }
             other => panic!("expected a video frame, got {other:?}"),
         }
         assert!(matches!(&kept[2], FdpClientEvent::Notice { message, .. } if message == "b"));
 
         // Dropping a frame is what recycles its buffer, so the reader never allocates again.
-        let lengths: Vec<usize> = [pool.take(), pool.take(), pool.take()]
+        let lengths: Vec<usize> = [pool.take_mut(), pool.take_mut(), pool.take_mut()]
             .iter()
             .map(|frame| frame.pixels.len())
             .collect();
         assert_eq!(lengths, [2000, 1000, 0], "dropped buffers come back, then fresh ones");
+    }
+
+    #[test]
+    fn rgba_dirty_rect_skips_identical_frames_and_bounds_localized_edits() {
+        let (w, h) = (320u16, 180u16);
+        let base = vec![42u8; usize::from(w) * usize::from(h) * 4];
+        assert_eq!(
+            compute_rgba_dirty_rect(&base, &base, w, h),
+            None,
+            "identical frames must yield None so GPU upload & repaint are skipped"
+        );
+
+        let mut edited = base.clone();
+        let set_px = |buf: &mut [u8], x: usize, y: usize, val: u8| {
+            let off = (y * usize::from(w) + x) * 4;
+            buf[off] = val;
+        };
+        set_px(&mut edited, 73, 41, 200);
+        set_px(&mut edited, 128, 99, 150);
+        assert_eq!(
+            compute_rgba_dirty_rect(&base, &edited, w, h),
+            Some(VideoDirtyRect {
+                x: 73,
+                y: 41,
+                width: 56,
+                height: 59,
+            })
+        );
     }
 }

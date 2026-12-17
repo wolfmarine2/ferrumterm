@@ -1347,6 +1347,12 @@ unsafe fn apply_rdp_properties(
         let _ = disp_put(&adv, "RedirectDrives", make_var_bool(false));
         let _ = disp_put(&adv, "Compress", make_var_i4(1));
         let _ = disp_put(&adv, "BitmapPeristence", make_var_i4(1));
+        // Because EnableHardwareMode is false (GDI/DWM presenter for multi-RDP reliability),
+        // leaving VideoPlaybackMode enabled causes mstscax to spin DXVA/Media Foundation GPU
+        // video decode -> VRAM-to-RAM readback -> GDI upload, spiking NVIDIA RTX GPUs to ~50%.
+        if disp_put(&adv, "VideoPlaybackMode", make_var_u4(0)).is_err() {
+            let _ = disp_put(&adv, "VideoPlaybackMode", make_var_i4(0));
+        }
     }
 
     // Set native Windows HiDPI DesktopScaleFactor BEFORE Connect().
@@ -1357,6 +1363,7 @@ unsafe fn apply_rdp_properties(
     let _ = set_extended_property(disp, "DesktopScaleFactor", make_var_u4(scale));
     let _ = set_extended_property(disp, "DeviceScaleFactor", make_var_u4(100));
     let _ = set_extended_property(disp, "EnableHardwareMode", make_var_bool(false));
+    let _ = set_extended_property(disp, "DisableH264HardwareDecode", make_var_bool(true));
     let _ = set_extended_property(disp, "AllowRelativeMouseMode", make_var_bool(false));
     // Suppress remote graphics updates while minimized so background RDP produces zero DWM load.
     let _ = set_extended_property(disp, "RemoteDesktop_SuppressWhenMinimized", make_var_u4(2));
@@ -3214,10 +3221,15 @@ mod tests {
             let sec = disp_get_dispatch(&disp, "SecuredSettings3").expect("SecuredSettings3 missing");
             let hook_mode = disp_get_i2(&sec, "KeyboardHookMode").unwrap_or(-1);
             assert_eq!(hook_mode, 1, "KeyboardHookMode must be 1 (remote)");
-            // Verify AcceleratorPassthrough & EnableWindowsKey
+            // Verify AcceleratorPassthrough, EnableWindowsKey & VideoPlaybackMode = 0 (GPU spike guard)
             let adv = disp_get_dispatch(&disp, "AdvancedSettings9").expect("AdvancedSettings9 missing");
             assert_eq!(disp_get_i2(&adv, "AcceleratorPassthrough").unwrap_or(-1), 1);
             assert_eq!(disp_get_i2(&adv, "EnableWindowsKey").unwrap_or(-1), 1);
+            assert_eq!(
+                disp_get_i2(&adv, "VideoPlaybackMode").unwrap_or(-1),
+                0,
+                "VideoPlaybackMode must be disabled when EnableHardwareMode=false to prevent DXVA/Copy GPU spikes"
+            );
             // Verify IOleInPlaceActiveObject activation & TranslateAccelerator work cleanly
             assert!(ipao.OnFrameWindowActivate(true).is_ok());
             let ctrl_hwnd = ipao.GetWindow().expect("IOleInPlaceActiveObject::GetWindow");

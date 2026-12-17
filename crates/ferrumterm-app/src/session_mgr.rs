@@ -11,17 +11,22 @@ use net_tools::{
     X11SidecarManager,
 };
 use proto_fdp::{
-    newest_video_only, CursorUpdate, DisplayInfo, FdpClientEvent, FdpConnectConfig, FdpFrame,
-    FdpInputCmd, FdpSessionHandle, FdpTileRect, FdpTransport, ServerHello, ServerStats,
+    merge_video_dirty_rects, newest_video_only, CursorUpdate, DisplayInfo, FdpClientEvent,
+    FdpConnectConfig, FdpFrame, FdpInputCmd, FdpSessionHandle, FdpTileRect, FdpTransport,
+    QualityHint, ServerHello, ServerStats, VideoDirtyRect,
 };
 use proto_legacy::{GfxRectUpdate, SerialSessionHandle, TelnetSessionHandle, VncInputCmd, VncSessionHandle};
 use proto_pty::{discover_local_shells, PtySessionHandle};
 use proto_rdp::{RdpInputCmd, RdpSessionHandle};
 use proto_ssh::{SshConnectTarget, SshSessionHandle, SshTunnelHandle};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc as std_mpsc, Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering},
+    mpsc as std_mpsc, Arc, Mutex,
+};
+use std::time::{Duration, Instant};
 use terminal_pipeline::TerminalPipeline;
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc as tokio_mpsc, RwLock};
@@ -54,7 +59,90 @@ pub struct GraphicalFramebuffer {
     pub pending_video: Option<PendingVideoFrame>,
     /// Whether the video texture, rather than the tile framebuffer, is what is on screen.
     pub show_video: bool,
-    pub video: Option<VideoTexture>,
+    /// Double-buffered native GL video textures (ping-ponged so an upload never writes into the
+    /// texture the GPU/DWM is still sampling for the previous frame).
+    pub video_slots: [Option<VideoSlot>; 2],
+    pub active_video_slot: usize,
+}
+
+/// One texture slot inside a tab's double-buffered native video presenter, tracking which pixel
+/// regions still need to be uploaded into this specific GL texture before it can be shown.
+pub struct VideoSlot {
+    pub texture: VideoTexture,
+    dirty: SlotDirty,
+}
+
+/// Per-texture dirty tracking: keeps up to 4 disjoint rectangles so two small distant updates
+/// (e.g. top-left cursor + bottom-right clock) never inflate into a full 4K upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SlotDirty {
+    Clean,
+    Rects(Vec<VideoDirtyRect>),
+    Full,
+}
+
+impl SlotDirty {
+    fn mark(&mut self, incoming: Option<VideoDirtyRect>) {
+        let Some(rect) = incoming else {
+            *self = Self::Full;
+            return;
+        };
+        if rect.width == 0 || rect.height == 0 {
+            return;
+        }
+        match self {
+            Self::Full => {}
+            Self::Clean => *self = Self::Rects(vec![rect]),
+            Self::Rects(list) => {
+                // Merge into any overlapping/adjacent rect; collapse if more than 4 disjoint rects.
+                let mut merged = rect;
+                let mut i = 0;
+                while i < list.len() {
+                    if rects_overlap_or_touch(list[i], merged) {
+                        merged = merged.union(list.swap_remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                if list.len() < 4 {
+                    list.push(merged);
+                } else {
+                    for r in list.drain(..) {
+                        merged = merged.union(r);
+                    }
+                    list.push(merged);
+                }
+            }
+        }
+    }
+
+    fn upload_rects(&self, frame_w: u16, frame_h: u16) -> Vec<VideoDirtyRect> {
+        let total = usize::from(frame_w) * usize::from(frame_h);
+        if total == 0 {
+            return Vec::new();
+        }
+        match self {
+            Self::Clean => Vec::new(),
+            Self::Full => vec![VideoDirtyRect::full(frame_w, frame_h)],
+            Self::Rects(list) => {
+                let area: usize = list.iter().map(|r| r.area()).sum();
+                if area * 4 >= total * 3 {
+                    vec![VideoDirtyRect::full(frame_w, frame_h)]
+                } else {
+                    list.clone()
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn rects_overlap_or_touch(a: VideoDirtyRect, b: VideoDirtyRect) -> bool {
+    let ax1 = a.x.saturating_add(a.width);
+    let ay1 = a.y.saturating_add(a.height);
+    let bx1 = b.x.saturating_add(b.width);
+    let by1 = b.y.saturating_add(b.height);
+    a.x <= bx1 && b.x <= ax1 && a.y <= by1 && b.y <= ay1
 }
 
 /// A decoded whole frame and its size, together until the upload consumes both.
@@ -63,6 +151,8 @@ pub struct PendingVideoFrame {
     pub height: u16,
     /// Borrowed from the reader's frame pool; dropping it returns the buffer.
     pub frame: FdpFrame,
+    /// Tight region changed since the previous emitted frame, or `None` for a full upload.
+    pub dirty_rect: Option<VideoDirtyRect>,
 }
 
 /// A GL texture egui can paint but does not manage: frames are uploaded to it straight from the
@@ -215,8 +305,165 @@ fn bound_texture_2d(gl: &glow::Context) -> Option<glow::Texture> {
     std::num::NonZeroU32::new(u32::try_from(bound).unwrap_or(0)).map(glow::NativeTexture)
 }
 
+/// The `PIXEL_UNPACK_BUFFER` currently bound, to restore after a PBO upload.
+fn bound_pixel_unpack_buffer(gl: &glow::Context) -> Option<glow::Buffer> {
+    // SAFETY: a plain state query, valid on OpenGL 2.1+ / ES 3.0+.
+    let bound = unsafe { gl.get_parameter_i32(glow::PIXEL_UNPACK_BUFFER_BINDING) };
+    std::num::NonZeroU32::new(u32::try_from(bound).unwrap_or(0)).map(glow::NativeBuffer)
+}
+
+/// Async OpenGL Pixel Unpack Buffer (PBO) streaming uploader with reusable sub-rect packing
+/// scratch. Uses `GL_STREAM_DRAW` buffer orphaning (`glBufferData(NULL)`) so uploading into a
+/// texture never stalls the NVIDIA OpenGL pipeline or forces synchronous driver staging copies.
+#[derive(Default)]
+pub struct VideoUploader {
+    pbos: Option<[glow::Buffer; 2]>,
+    probed: bool,
+    next: usize,
+    scratch: Vec<u8>,
+}
+
+impl VideoUploader {
+    fn ensure_pbos(&mut self, gl: &glow::Context) {
+        if self.probed {
+            return;
+        }
+        self.probed = true;
+        let ver = gl.version();
+        let supports_pbo = if ver.is_embedded {
+            ver.major >= 3
+        } else {
+            ver.major > 2 || (ver.major == 2 && ver.minor >= 1)
+        };
+        if !supports_pbo {
+            return;
+        }
+        // SAFETY: `gl` is the current OpenGL 2.1+/ES 3.0+ context.
+        unsafe {
+            if let (Ok(b0), Ok(b1)) = (gl.create_buffer(), gl.create_buffer()) {
+                self.pbos = Some([b0, b1]);
+            }
+        }
+    }
+
+    /// Upload a sub-rectangle `rect` out of `pixels` (`frame_w`×`frame_h` RGBA8) into `texture`.
+    /// Restores both `TEXTURE_BINDING_2D` and `PIXEL_UNPACK_BUFFER_BINDING` before returning.
+    pub fn upload_subrect(
+        &mut self,
+        gl: &glow::Context,
+        texture: glow::Texture,
+        frame_w: u16,
+        frame_h: u16,
+        pixels: &[u8],
+        rect: VideoDirtyRect,
+    ) {
+        let fw = usize::from(frame_w);
+        let fh = usize::from(frame_h);
+        if fw == 0 || fh == 0 || pixels.len() != fw * fh * 4 {
+            return;
+        }
+        let rx = usize::from(rect.x).min(fw);
+        let ry = usize::from(rect.y).min(fh);
+        let rw = usize::from(rect.width).min(fw - rx);
+        let rh = usize::from(rect.height).min(fh - ry);
+        if rw == 0 || rh == 0 {
+            return;
+        }
+
+        self.ensure_pbos(gl);
+        let pbo_slot = self.pbos.map(|pbos| {
+            let pbo = pbos[self.next];
+            self.next = (self.next + 1) % pbos.len();
+            pbo
+        });
+
+        let stride = fw * 4;
+        let data: &[u8] = if rx == 0 && rw == fw {
+            // Contiguous full-width band: zero CPU copy!
+            &pixels[ry * stride..(ry + rh) * stride]
+        } else {
+            let row_bytes = rw * 4;
+            let total_bytes = row_bytes * rh;
+            self.scratch.resize(total_bytes, 0);
+            for row in 0..rh {
+                let src_off = (ry + row) * stride + rx * 4;
+                let dst_off = row * row_bytes;
+                self.scratch[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&pixels[src_off..src_off + row_bytes]);
+            }
+            &self.scratch[..total_bytes]
+        };
+
+        // SAFETY: `texture` is a live 2D texture and all modified bindings are restored.
+        unsafe {
+            let prev_tex = bound_texture_2d(gl);
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            if let Some(pbo) = pbo_slot {
+                let prev_pbo = bound_pixel_unpack_buffer(gl);
+                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(pbo));
+                if let Ok(byte_len) = i32::try_from(data.len()) {
+                    // Orphan previous storage before writing so the driver hands us a fresh
+                    // async DMA staging buffer without stalling on the previous frame.
+                    gl.buffer_data_size(glow::PIXEL_UNPACK_BUFFER, byte_len, glow::STREAM_DRAW);
+                    gl.buffer_sub_data_u8_slice(glow::PIXEL_UNPACK_BUFFER, 0, data);
+                    gl.tex_sub_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        rx as i32,
+                        ry as i32,
+                        rw as i32,
+                        rh as i32,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::BufferOffset(0),
+                    );
+                } else {
+                    gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+                    gl.tex_sub_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        rx as i32,
+                        ry as i32,
+                        rw as i32,
+                        rh as i32,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(data)),
+                    );
+                }
+                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, prev_pbo);
+            } else {
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    rx as i32,
+                    ry as i32,
+                    rw as i32,
+                    rh as i32,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(data)),
+                );
+            }
+            gl.bind_texture(glow::TEXTURE_2D, prev_tex);
+        }
+    }
+
+    /// Release GPU PBO handles cleanly when the OpenGL context exits.
+    pub fn destroy(&mut self, gl: &glow::Context) {
+        if let Some([b0, b1]) = self.pbos.take() {
+            // SAFETY: handles were created on this context.
+            unsafe {
+                gl.delete_buffer(b0);
+                gl.delete_buffer(b1);
+            }
+        }
+    }
+}
+
 /// Upload `pixels`, tightly packed RGBA rows of a `width`×`height` frame, to the top-left corner
 /// of `texture`. The buffer may be reused as soon as this returns.
+#[cfg(test)]
 pub fn upload_video_texture(
     gl: &glow::Context,
     texture: glow::Texture,
@@ -266,56 +513,138 @@ impl GraphicalFramebuffer {
             texture: None,
             pending_video: None,
             show_video: false,
-            video: None,
+            video_slots: [None, None],
+            active_video_slot: 0,
         }
     }
 
+    /// Active native video texture currently presented on screen, if any.
+    pub fn active_video(&self) -> Option<&VideoTexture> {
+        self.video_slots[self.active_video_slot]
+            .as_ref()
+            .map(|slot| &slot.texture)
+    }
+
     /// Adopt a decoded whole frame for the next GPU upload. Its size becomes the desktop size;
-    /// the native video texture survives the change, the tile framebuffer is recreated.
-    pub fn set_video_frame(&mut self, width: u16, height: u16, frame: FdpFrame) {
+    /// the native video textures survive the change, the tile framebuffer is recreated, and any
+    /// un-uploaded frame's dirty rect is unioned into the newcomer so partial uploads stay exact.
+    pub fn set_video_frame(
+        &mut self,
+        width: u16,
+        height: u16,
+        frame: FdpFrame,
+        dirty_rect: Option<VideoDirtyRect>,
+    ) {
         if width == 0 || height == 0 {
             return;
         }
+        let mut effective_dirty = dirty_rect;
         if width != self.width || height != self.height {
             let mut next = Self::new(width, height);
-            next.video = self.video.take();
+            next.video_slots = [self.video_slots[0].take(), self.video_slots[1].take()];
+            next.active_video_slot = self.active_video_slot;
+            for slot in next.video_slots.iter_mut().flatten() {
+                slot.dirty = SlotDirty::Full;
+            }
             *self = next;
+            effective_dirty = None;
+        } else if let Some(prev_pending) = self.pending_video.take() {
+            effective_dirty = merge_video_dirty_rects(prev_pending.dirty_rect, effective_dirty);
         }
         // Replacing a frame that was never uploaded drops it, which returns its buffer.
         self.pending_video = Some(PendingVideoFrame {
             width,
             height,
             frame,
+            dirty_rect: effective_dirty,
         });
     }
 
-    /// Upload the pending frame into this tab's native texture. Returns `false` and leaves the
-    /// frame in place when the driver refuses a texture, so `blit_pending_video` can take over.
+    /// Upload the pending frame into the inactive double-buffered native texture via async PBO
+    /// sub-rect upload. Returns `false` and leaves the frame in place when the driver refuses a
+    /// texture, so `blit_pending_video` can take over.
     pub fn upload_video(
         &mut self,
         gl: &glow::Context,
         pool: &VideoTexturePool,
+        uploader: &mut VideoUploader,
         register: &mut dyn FnMut(u16, u16) -> Option<(egui::TextureId, glow::Texture)>,
     ) -> bool {
         let Some(pending) = self.pending_video.as_ref() else {
             return false;
         };
         let (width, height) = (pending.width, pending.height);
-        if pending.frame.pixels.len() != usize::from(width) * usize::from(height) * 4 {
+        if pending.frame.pixels().len() != usize::from(width) * usize::from(height) * 4 {
             // Not a frame of the announced size; there is nothing sensible to show.
             self.pending_video = None;
             return true;
         }
-        if !self.video.as_ref().is_some_and(|tex| tex.fits(width, height)) {
+
+        // Propagate the incoming delta to every existing texture slot so whichever slot we flip to
+        // always converges to the exact latest frame pixels.
+        let delta = pending.dirty_rect;
+        for slot in self.video_slots.iter_mut().flatten() {
+            slot.dirty.mark(delta);
+        }
+
+        // Choose the inactive slot (slot 0 on the very first frame, slot 1 on frame 2+, alternating
+        // thereafter) so we never mutate the texture GPU/DWM is still reading from last frame.
+        let target_idx = if self.video_slots[0].is_none() {
+            0
+        } else if self.video_slots[1].is_none() {
+            1
+        } else {
+            1 - self.active_video_slot
+        };
+
+        let needs_acquire = !self.video_slots[target_idx]
+            .as_ref()
+            .is_some_and(|slot| slot.texture.fits(width, height));
+        if needs_acquire {
             // Acquiring first and dropping the old texture second keeps the pool from handing
             // this tab its own, too-small texture back.
             match pool.acquire(width, height, register) {
-                Some(texture) => self.video = Some(texture),
-                None => return false,
+                Some(texture) => {
+                    self.video_slots[target_idx] = Some(VideoSlot {
+                        texture,
+                        dirty: SlotDirty::Full,
+                    });
+                }
+                None => {
+                    // If slot 0 already exists and fits, fall back to uploading to slot 0 rather
+                    // than failing completely on a constrained driver.
+                    if target_idx == 1
+                        && self.video_slots[0]
+                            .as_ref()
+                            .is_some_and(|slot| slot.texture.fits(width, height))
+                    {
+                        let slot = self.video_slots[0].as_mut().unwrap();
+                        let rects = slot.dirty.upload_rects(width, height);
+                        let pixels = pending.frame.pixels();
+                        for r in rects {
+                            uploader.upload_subrect(gl, slot.texture.native, width, height, pixels, r);
+                        }
+                        slot.dirty = SlotDirty::Clean;
+                        self.active_video_slot = 0;
+                        self.pending_video = None;
+                        self.show_video = true;
+                        return true;
+                    }
+                    return false;
+                }
             }
         }
-        let texture = self.video.as_ref().expect("a texture was acquired above");
-        upload_video_texture(gl, texture.native, width, height, &pending.frame.pixels);
+
+        let slot = self.video_slots[target_idx]
+            .as_mut()
+            .expect("a video texture slot was acquired above");
+        let rects = slot.dirty.upload_rects(width, height);
+        let pixels = pending.frame.pixels();
+        for r in rects {
+            uploader.upload_subrect(gl, slot.texture.native, width, height, pixels, r);
+        }
+        slot.dirty = SlotDirty::Clean;
+        self.active_video_slot = target_idx;
         self.pending_video = None;
         self.show_video = true;
         true
@@ -327,8 +656,8 @@ impl GraphicalFramebuffer {
         let Some(pending) = self.pending_video.take() else {
             return;
         };
-        if self.rgba.len() == pending.frame.pixels.len() {
-            self.rgba.copy_from_slice(&pending.frame.pixels);
+        if self.rgba.len() == pending.frame.pixels().len() {
+            self.rgba.copy_from_slice(pending.frame.pixels());
             self.dirty = true;
             self.full_dirty = true;
         }
@@ -531,6 +860,166 @@ pub struct FdpUiState {
     pub show_diag_drawer: bool,
     pub all_black_frames: u32,
     pub server_notices: Vec<String>,
+    /// Shared throttle state so both the UI thread and background FDP pump can drop `ferrumd`
+    /// down to 2 FPS while the tab is hidden or the window is minimized, and restore immediately.
+    pub throttle: Arc<FdpStreamThrottle>,
+    pub hidden_since: Option<Instant>,
+}
+
+/// Shared FDP stream throttling state synchronized between the UI tab and its async event pump.
+pub struct FdpStreamThrottle {
+    pub target_fps: AtomicU16,
+    pub quality: AtomicU8,
+    pub lossless_text: AtomicBool,
+    pub server_throttled: AtomicBool,
+    pub cmd_tx: Mutex<Option<tokio_mpsc::Sender<FdpInputCmd>>>,
+}
+
+impl FdpStreamThrottle {
+    pub fn new(target_fps: u16, quality: u8, lossless_text: bool) -> Self {
+        Self {
+            target_fps: AtomicU16::new(target_fps),
+            quality: AtomicU8::new(quality),
+            lossless_text: AtomicBool::new(lossless_text),
+            server_throttled: AtomicBool::new(false),
+            cmd_tx: Mutex::new(None),
+        }
+    }
+
+    pub fn set_sender(&self, tx: tokio_mpsc::Sender<FdpInputCmd>) {
+        if let Ok(mut guard) = self.cmd_tx.lock() {
+            *guard = Some(tx);
+        }
+    }
+
+    /// Request low-FPS idle mode from `ferrumd` when hidden/minimized. Returns `true` if sent.
+    pub fn throttle_if_needed(&self) -> bool {
+        if self.server_throttled.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let cmd = FdpInputCmd::QualityHint(QualityHint {
+            target_fps: 2,
+            quality: self.quality.load(Ordering::Relaxed),
+            lossless_text: self.lossless_text.load(Ordering::Relaxed),
+            request_keyframe: false,
+        });
+        if let Ok(guard) = self.cmd_tx.lock() {
+            if let Some(ref tx) = *guard {
+                let _ = tx.try_send(cmd);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Restore the user's configured target FPS + request an immediate keyframe on visibility.
+    pub fn restore_if_throttled(&self) -> bool {
+        if !self.server_throttled.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        let cmd = FdpInputCmd::QualityHint(QualityHint {
+            target_fps: self.target_fps.load(Ordering::Relaxed).max(5),
+            quality: self.quality.load(Ordering::Relaxed),
+            lossless_text: self.lossless_text.load(Ordering::Relaxed),
+            request_keyframe: true,
+        });
+        if let Ok(guard) = self.cmd_tx.lock() {
+            if let Some(ref tx) = *guard {
+                let _ = tx.try_send(cmd);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Shared visibility state used by background session pumps to avoid waking OpenGL for hidden
+/// tabs or minimized windows and to cap unfocused multi-monitor frame rates.
+pub struct RenderVisibility {
+    main_hwnd: isize,
+    visible_tabs: Mutex<HashSet<Uuid>>,
+}
+
+impl RenderVisibility {
+    pub fn new(main_hwnd: isize) -> Self {
+        Self {
+            main_hwnd,
+            visible_tabs: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn set_visible_tabs(&self, ids: impl IntoIterator<Item = Uuid>) {
+        if let Ok(mut guard) = self.visible_tabs.lock() {
+            guard.clear();
+            guard.extend(ids);
+        }
+    }
+
+    #[inline]
+    pub fn is_minimized(&self) -> bool {
+        #[cfg(windows)]
+        {
+            proto_rdp::native_win::is_window_minimized_on_ui_thread(self.main_hwnd)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self.main_hwnd;
+            false
+        }
+    }
+
+    #[inline]
+    pub fn is_foreground(&self) -> bool {
+        #[cfg(windows)]
+        {
+            proto_rdp::native_win::is_window_foreground_on_ui_thread(self.main_hwnd)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self.main_hwnd;
+            true
+        }
+    }
+
+    #[inline]
+    pub fn is_tab_visible(&self, tab_id: Uuid) -> bool {
+        if self.is_minimized() {
+            return false;
+        }
+        self.visible_tabs
+            .lock()
+            .map(|set| set.is_empty() || set.contains(&tab_id))
+            .unwrap_or(true)
+    }
+}
+
+/// Per-stream repaint coalescer so bursty remote frames or terminal output never flood egui with
+/// back-to-back OpenGL redraws faster than the active refresh ceiling while still guaranteeing
+/// the very last frame of any burst is always presented.
+#[derive(Default)]
+pub struct StreamRepaintPacer {
+    last_wake: Option<Instant>,
+    scheduled_at: Option<Instant>,
+}
+
+impl StreamRepaintPacer {
+    pub fn wake_paced(&mut self, ctx: &egui::Context, min_interval: Duration) {
+        let now = Instant::now();
+        if self
+            .last_wake
+            .is_none_or(|prev| now.duration_since(prev) >= min_interval)
+        {
+            self.last_wake = Some(now);
+            self.scheduled_at = None;
+            ctx.request_repaint();
+        } else if let Some(prev) = self.last_wake {
+            let target = prev + min_interval;
+            if self.scheduled_at.is_none_or(|s| s > target) {
+                self.scheduled_at = Some(target);
+                ctx.request_repaint_after(target.saturating_duration_since(now));
+            }
+        }
+    }
 }
 
 pub struct EditorTabState {
@@ -583,12 +1072,14 @@ fn fdp_app_event(runtime_id: Uuid, ev: FdpClientEvent) -> AppEvent {
             width,
             height,
             frame,
+            dirty_rect,
         } => AppEvent::FdpVideoFrame {
             runtime_id,
             display_id,
             width,
             height,
             frame,
+            dirty_rect,
         },
         FdpClientEvent::Cursor(cursor) => AppEvent::FdpCursor { runtime_id, cursor },
         FdpClientEvent::Topology(topo) => AppEvent::FdpTopology {
@@ -650,6 +1141,7 @@ pub enum AppEvent {
         width: u16,
         height: u16,
         frame: FdpFrame,
+        dirty_rect: Option<VideoDirtyRect>,
     },
     FdpCursor {
         runtime_id: Uuid,
@@ -729,6 +1221,7 @@ pub struct SessionManager {
     pub event_rx: std_mpsc::Receiver<AppEvent>,
     pub ctx: egui::Context,
     pub main_hwnd: isize,
+    pub visibility: Arc<RenderVisibility>,
     pub local_shells: Vec<LocalShellProfile>,
     pub active_tunnels: HashMap<String, SshTunnelHandle>,
     pub http_server: Option<BuiltinHttpServer>,
@@ -761,6 +1254,7 @@ impl SessionManager {
             event_rx,
             ctx,
             main_hwnd,
+            visibility: Arc::new(RenderVisibility::new(main_hwnd)),
             local_shells,
             active_tunnels: HashMap::new(),
             http_server: None,
@@ -811,11 +1305,17 @@ impl SessionManager {
 
         let ev_tx = self.event_tx.clone();
         let ctx = self.ctx.clone();
+        let vis = self.visibility.clone();
         let exit_tx = self.event_tx.clone();
         let exit_ctx = self.ctx.clone();
 
         self.rt.spawn(async move {
-            while let Some(raw) = out_rx.recv().await {
+            let mut pacer = StreamRepaintPacer::default();
+            while let Some(first) = out_rx.recv().await {
+                let mut raw = first;
+                while let Ok(more) = out_rx.try_recv() {
+                    raw.extend_from_slice(&more);
+                }
                 let processed = {
                     let mut p = pipeline.lock().unwrap();
                     p.process(&raw)
@@ -825,7 +1325,14 @@ impl SessionManager {
                     bytes: processed.bytes,
                     detected_cwd: processed.detected_cwd,
                 });
-                ctx.request_repaint();
+                if vis.is_tab_visible(id) {
+                    let interval = if vis.is_foreground() {
+                        Duration::from_millis(16)
+                    } else {
+                        Duration::from_millis(66)
+                    };
+                    pacer.wake_paced(&ctx, interval);
+                }
             }
         });
 
@@ -911,11 +1418,17 @@ impl SessionManager {
                 let (out_tx, mut out_rx) = tokio_mpsc::channel::<Vec<u8>>(256);
                 let ev_tx = self.event_tx.clone();
                 let ctx = self.ctx.clone();
+                let vis = self.visibility.clone();
                 let exit_tx = self.event_tx.clone();
                 let exit_ctx = self.ctx.clone();
 
                 self.rt.spawn(async move {
-                    while let Some(raw) = out_rx.recv().await {
+                    let mut pacer = StreamRepaintPacer::default();
+                    while let Some(first) = out_rx.recv().await {
+                        let mut raw = first;
+                        while let Ok(more) = out_rx.try_recv() {
+                            raw.extend_from_slice(&more);
+                        }
                         let processed = {
                             let mut p = pipeline.lock().unwrap();
                             p.process(&raw)
@@ -925,7 +1438,14 @@ impl SessionManager {
                             bytes: processed.bytes,
                             detected_cwd: processed.detected_cwd,
                         });
-                        ctx.request_repaint();
+                        if vis.is_tab_visible(id) {
+                            let interval = if vis.is_foreground() {
+                                Duration::from_millis(16)
+                            } else {
+                                Duration::from_millis(66)
+                            };
+                            pacer.wake_paced(&ctx, interval);
+                        }
                     }
                 });
 
@@ -983,7 +1503,7 @@ impl SessionManager {
                 let x11_port = self.x11_status.port;
                 let ev_tx = self.event_tx.clone();
                 let ctx = self.ctx.clone();
-                let main_hwnd = self.main_hwnd;
+                let vis = self.visibility.clone();
 
                 self.rt.spawn(async move {
                     let (out_tx, mut out_rx) = tokio_mpsc::channel::<Vec<u8>>(256);
@@ -991,9 +1511,15 @@ impl SessionManager {
 
                     let ev_out = ev_tx.clone();
                     let ctx_out = ctx.clone();
+                    let vis_out = vis.clone();
                     let pipe_bg = pipeline.clone();
                     tokio::spawn(async move {
-                        while let Some(raw) = out_rx.recv().await {
+                        let mut pacer = StreamRepaintPacer::default();
+                        while let Some(first) = out_rx.recv().await {
+                            let mut raw = first;
+                            while let Ok(more) = out_rx.try_recv() {
+                                raw.extend_from_slice(&more);
+                            }
                             let processed = {
                                 let mut p = pipe_bg.lock().unwrap();
                                 p.process(&raw)
@@ -1003,19 +1529,20 @@ impl SessionManager {
                                 bytes: processed.bytes,
                                 detected_cwd: processed.detected_cwd,
                             });
-                            #[cfg(windows)]
-                            let skip_repaint =
-                                proto_rdp::native_win::is_window_minimized_on_ui_thread(main_hwnd);
-                            #[cfg(not(windows))]
-                            let skip_repaint = false;
-                            if !skip_repaint {
-                                ctx_out.request_repaint();
+                            if vis_out.is_tab_visible(id) {
+                                let interval = if vis_out.is_foreground() {
+                                    Duration::from_millis(16)
+                                } else {
+                                    Duration::from_millis(66)
+                                };
+                                pacer.wake_paced(&ctx_out, interval);
                             }
                         }
                     });
 
                     let ev_mon = ev_tx.clone();
                     let ctx_mon = ctx.clone();
+                    let vis_mon = vis.clone();
                     tokio::spawn(async move {
                         while let Some(m) = mon_rx.recv().await {
                             let _ = ev_mon.send(AppEvent::MonitorMetrics {
@@ -1023,13 +1550,8 @@ impl SessionManager {
                                 metrics: m,
                             });
                             // Avoid triggering background OpenGL SwapBuffers every 2s while a
-                            // local 3D game is running in the foreground; metrics drain on focus.
-                            #[cfg(windows)]
-                            let should_repaint =
-                                proto_rdp::native_win::is_window_foreground_on_ui_thread(main_hwnd);
-                            #[cfg(not(windows))]
-                            let should_repaint = true;
-                            if should_repaint {
+                            // local 3D game is running in the foreground or this SSH tab is hidden.
+                            if vis_mon.is_tab_visible(id) && vis_mon.is_foreground() {
                                 ctx_mon.request_repaint();
                             }
                         }
@@ -1111,13 +1633,20 @@ impl SessionManager {
                 let port = if cfg.port == 0 { 23 } else { cfg.port };
                 let ev_tx = self.event_tx.clone();
                 let ctx = self.ctx.clone();
+                let vis = self.visibility.clone();
 
                 self.rt.spawn(async move {
                     let (out_tx, mut out_rx) = tokio_mpsc::channel::<Vec<u8>>(256);
                     let ev_out = ev_tx.clone();
                     let ctx_out = ctx.clone();
+                    let vis_out = vis.clone();
                     tokio::spawn(async move {
-                        while let Some(raw) = out_rx.recv().await {
+                        let mut pacer = StreamRepaintPacer::default();
+                        while let Some(first) = out_rx.recv().await {
+                            let mut raw = first;
+                            while let Ok(more) = out_rx.try_recv() {
+                                raw.extend_from_slice(&more);
+                            }
                             let processed = {
                                 let mut p = pipeline.lock().unwrap();
                                 p.process(&raw)
@@ -1127,7 +1656,14 @@ impl SessionManager {
                                 bytes: processed.bytes,
                                 detected_cwd: processed.detected_cwd,
                             });
-                            ctx_out.request_repaint();
+                            if vis_out.is_tab_visible(id) {
+                                let interval = if vis_out.is_foreground() {
+                                    Duration::from_millis(16)
+                                } else {
+                                    Duration::from_millis(66)
+                                };
+                                pacer.wake_paced(&ctx_out, interval);
+                            }
                         }
                     });
                     let close_tx = ev_tx.clone();
@@ -1204,11 +1740,17 @@ impl SessionManager {
                 let (out_tx, mut out_rx) = tokio_mpsc::channel::<Vec<u8>>(256);
                 let ev_tx = self.event_tx.clone();
                 let ctx = self.ctx.clone();
+                let vis = self.visibility.clone();
                 let close_tx = self.event_tx.clone();
                 let close_ctx = self.ctx.clone();
 
                 self.rt.spawn(async move {
-                    while let Some(raw) = out_rx.recv().await {
+                    let mut pacer = StreamRepaintPacer::default();
+                    while let Some(first) = out_rx.recv().await {
+                        let mut raw = first;
+                        while let Ok(more) = out_rx.try_recv() {
+                            raw.extend_from_slice(&more);
+                        }
                         let processed = {
                             let mut p = pipeline.lock().unwrap();
                             p.process(&raw)
@@ -1218,7 +1760,14 @@ impl SessionManager {
                             bytes: processed.bytes,
                             detected_cwd: processed.detected_cwd,
                         });
-                        ctx.request_repaint();
+                        if vis.is_tab_visible(id) {
+                            let interval = if vis.is_foreground() {
+                                Duration::from_millis(16)
+                            } else {
+                                Duration::from_millis(66)
+                            };
+                            pacer.wake_paced(&ctx, interval);
+                        }
                     }
                 });
 
@@ -1424,18 +1973,34 @@ impl SessionManager {
                 let dom_clone = domain.clone();
                 let ev_tx = self.event_tx.clone();
                 let ctx = self.ctx.clone();
+                let vis = self.visibility.clone();
 
                 self.rt.spawn(async move {
                     let (frame_tx, mut frame_rx) = tokio_mpsc::channel::<GfxRectUpdate>(32);
                     let ev_f = ev_tx.clone();
                     let ctx_f = ctx.clone();
+                    let vis_f = vis.clone();
                     tokio::spawn(async move {
-                        while let Some(rect) = frame_rx.recv().await {
+                        let mut pacer = StreamRepaintPacer::default();
+                        while let Some(first) = frame_rx.recv().await {
                             let _ = ev_f.send(AppEvent::GfxFrame {
                                 runtime_id: id,
-                                rect,
+                                rect: first,
                             });
-                            ctx_f.request_repaint();
+                            while let Ok(rect) = frame_rx.try_recv() {
+                                let _ = ev_f.send(AppEvent::GfxFrame {
+                                    runtime_id: id,
+                                    rect,
+                                });
+                            }
+                            if vis_f.is_tab_visible(id) {
+                                let interval = if vis_f.is_foreground() {
+                                    Duration::from_millis(16)
+                                } else {
+                                    Duration::from_millis(33)
+                                };
+                                pacer.wake_paced(&ctx_f, interval);
+                            }
                         }
                     });
                     let close_tx = ev_tx.clone();
@@ -1590,11 +2155,19 @@ impl SessionManager {
 
                 let ev_tx = self.event_tx.clone();
                 let ctx = self.ctx.clone();
+                let vis = self.visibility.clone();
+                let throttle = Arc::new(FdpStreamThrottle::new(fps, quality, true));
+                let throttle_bg = Arc::clone(&throttle);
                 self.rt.spawn(async move {
                     let (fdp_tx, mut fdp_rx) = tokio_mpsc::channel::<FdpClientEvent>(64);
                     let ev_f = ev_tx.clone();
                     let ctx_f = ctx.clone();
+                    let vis_f = vis.clone();
+                    let throttle_pump = Arc::clone(&throttle_bg);
                     tokio::spawn(async move {
+                        let mut frame_pacer = StreamRepaintPacer::default();
+                        let mut stats_pacer = StreamRepaintPacer::default();
+                        let mut hidden_since: Option<Instant> = None;
                         while let Some(first) = fdp_rx.recv().await {
                             // Take everything queued so far together. The UI shows one frame per
                             // pass, so when several have piled up (slow repaint, hidden window)
@@ -1603,11 +2176,58 @@ impl SessionManager {
                             while let Ok(next) = fdp_rx.try_recv() {
                                 batch.push(next);
                             }
-                            for app_ev in newest_video_only(batch).map(|ev| fdp_app_event(id, ev))
-                            {
-                                let _ = ev_f.send(app_ev);
+                            let mut has_lifecycle = false;
+                            let mut has_visual = false;
+                            let mut has_cursor = false;
+                            let mut has_stats = false;
+                            for ev in newest_video_only(batch) {
+                                match &ev {
+                                    FdpClientEvent::Connected(_)
+                                    | FdpClientEvent::Topology(_)
+                                    | FdpClientEvent::Notice { .. } => has_lifecycle = true,
+                                    FdpClientEvent::VideoFrame { .. }
+                                    | FdpClientEvent::TileBatch { .. } => has_visual = true,
+                                    FdpClientEvent::Cursor(_) => has_cursor = true,
+                                    FdpClientEvent::Stats(_) => has_stats = true,
+                                    FdpClientEvent::ClipboardText(_) => {}
+                                }
+                                let _ = ev_f.send(fdp_app_event(id, ev));
                             }
-                            ctx_f.request_repaint();
+
+                            let visible = vis_f.is_tab_visible(id);
+                            if visible {
+                                hidden_since = None;
+                                throttle_pump.restore_if_throttled();
+                            } else {
+                                let since = *hidden_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() >= Duration::from_millis(1500) {
+                                    throttle_pump.throttle_if_needed();
+                                }
+                            }
+
+                            if has_lifecycle && !vis_f.is_minimized() {
+                                ctx_f.request_repaint();
+                            } else if visible {
+                                let fg = vis_f.is_foreground();
+                                if has_visual {
+                                    let min_interval = if fg {
+                                        let target = throttle_pump
+                                            .target_fps
+                                            .load(Ordering::Relaxed)
+                                            .clamp(30, proto_fdp::FDP_MAX_FPS);
+                                        Duration::from_micros(1_000_000 / u64::from(target))
+                                    } else {
+                                        // Cap unfocused multi-monitor repaints to 30 FPS so a
+                                        // background remote never steals GPU from foreground games.
+                                        Duration::from_millis(33)
+                                    };
+                                    frame_pacer.wake_paced(&ctx_f, min_interval);
+                                } else if has_cursor && fg {
+                                    frame_pacer.wake_paced(&ctx_f, Duration::from_millis(8));
+                                } else if has_stats && fg {
+                                    stats_pacer.wake_paced(&ctx_f, Duration::from_millis(1000));
+                                }
+                            }
                         }
                     });
 
@@ -1627,6 +2247,7 @@ impl SessionManager {
                     .await
                     {
                         Ok(handle) => {
+                            throttle_bg.set_sender(handle.command_sender());
                             let (dw, dh) = handle
                                 .server_hello
                                 .displays
@@ -1727,6 +2348,8 @@ impl SessionManager {
                         show_diag_drawer: false,
                         all_black_frames: 0,
                         server_notices: Vec::new(),
+                        throttle,
+                        hidden_since: None,
                     }),
                     gfx: Some(GraphicalFramebuffer::new(init_w, init_h)),
                     editor: None,
@@ -1740,18 +2363,34 @@ impl SessionManager {
                 let password = cred.and_then(|c| c.secret.clone());
                 let ev_tx = self.event_tx.clone();
                 let ctx = self.ctx.clone();
+                let vis = self.visibility.clone();
 
                 self.rt.spawn(async move {
                     let (frame_tx, mut frame_rx) = tokio_mpsc::channel::<GfxRectUpdate>(32);
                     let ev_f = ev_tx.clone();
                     let ctx_f = ctx.clone();
+                    let vis_f = vis.clone();
                     tokio::spawn(async move {
-                        while let Some(rect) = frame_rx.recv().await {
+                        let mut pacer = StreamRepaintPacer::default();
+                        while let Some(first) = frame_rx.recv().await {
                             let _ = ev_f.send(AppEvent::GfxFrame {
                                 runtime_id: id,
-                                rect,
+                                rect: first,
                             });
-                            ctx_f.request_repaint();
+                            while let Ok(rect) = frame_rx.try_recv() {
+                                let _ = ev_f.send(AppEvent::GfxFrame {
+                                    runtime_id: id,
+                                    rect,
+                                });
+                            }
+                            if vis_f.is_tab_visible(id) {
+                                let interval = if vis_f.is_foreground() {
+                                    Duration::from_millis(16)
+                                } else {
+                                    Duration::from_millis(33)
+                                };
+                                pacer.wake_paced(&ctx_f, interval);
+                            }
                         }
                     });
                     let close_tx = ev_tx.clone();
@@ -2588,25 +3227,83 @@ mod tests {
     #[test]
     fn a_video_frame_sets_the_desktop_size_and_keeps_the_texture() {
         let mut gfx = GraphicalFramebuffer::new(1920, 1080);
-        gfx.video = Some(
-            VideoTexturePool::default()
+        gfx.video_slots[0] = Some(VideoSlot {
+            texture: VideoTexturePool::default()
                 .acquire(1920, 1080, &mut |_, _| Some(fake_texture(1)))
                 .unwrap(),
-        );
+            dirty: SlotDirty::Clean,
+        });
 
-        gfx.set_video_frame(2560, 1440, pooled_frame(&[1; 2560 * 1440 * 4]));
+        gfx.set_video_frame(2560, 1440, pooled_frame(&[1; 2560 * 1440 * 4]), None);
         assert_eq!((gfx.width, gfx.height), (2560, 1440), "the frame is the desktop");
         assert_eq!(gfx.rgba.len(), 2560 * 1440 * 4, "tile framebuffer follows");
-        assert_eq!(gfx.video.as_ref().map(VideoTexture::id), Some(fake_texture(1).0));
+        assert_eq!(gfx.active_video().map(VideoTexture::id), Some(fake_texture(1).0));
 
-        // A frame of the same size replaces one that has not been uploaded yet.
-        gfx.set_video_frame(2560, 1440, pooled_frame(&[2; 2560 * 1440 * 4]));
-        assert_eq!(gfx.pending_video.as_ref().unwrap().frame.pixels[0], 2);
+        // A frame of the same size replaces one that has not been uploaded yet, preserving full dirty.
+        gfx.set_video_frame(
+            2560,
+            1440,
+            pooled_frame(&[2; 2560 * 1440 * 4]),
+            Some(VideoDirtyRect {
+                x: 10,
+                y: 10,
+                width: 32,
+                height: 32,
+            }),
+        );
+        assert_eq!(gfx.pending_video.as_ref().unwrap().frame.pixels()[0], 2);
+        assert!(
+            gfx.pending_video.as_ref().unwrap().dirty_rect.is_none(),
+            "replacing a pending full frame must keep dirty_rect = None"
+        );
         assert!(!gfx.show_video, "nothing is on screen before the upload");
 
         // A sizeless frame cannot be shown and is discarded.
-        gfx.set_video_frame(0, 0, pooled_frame(&[]));
-        assert_eq!(gfx.pending_video.as_ref().unwrap().frame.pixels[0], 2);
+        gfx.set_video_frame(0, 0, pooled_frame(&[]), None);
+        assert_eq!(gfx.pending_video.as_ref().unwrap().frame.pixels()[0], 2);
+    }
+
+    #[test]
+    fn slot_dirty_keeps_disjoint_small_rects_separate_and_collapses_large_areas() {
+        let mut dirty = SlotDirty::Clean;
+        dirty.mark(Some(VideoDirtyRect {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 32,
+        }));
+        dirty.mark(Some(VideoDirtyRect {
+            x: 3800,
+            y: 2100,
+            width: 32,
+            height: 32,
+        }));
+        let rects = dirty.upload_rects(3840, 2160);
+        assert_eq!(
+            rects.len(),
+            2,
+            "two tiny distant updates must not inflate into a full 4K upload"
+        );
+
+        // Overlapping updates merge cleanly.
+        dirty.mark(Some(VideoDirtyRect {
+            x: 16,
+            y: 16,
+            width: 32,
+            height: 32,
+        }));
+        let rects = dirty.upload_rects(3840, 2160);
+        assert_eq!(rects.len(), 2);
+
+        // Area >= 75% collapses to a single full-frame upload.
+        dirty.mark(Some(VideoDirtyRect {
+            x: 0,
+            y: 0,
+            width: 3600,
+            height: 2000,
+        }));
+        let rects = dirty.upload_rects(3840, 2160);
+        assert_eq!(rects, vec![VideoDirtyRect::full(3840, 2160)]);
     }
 
     #[test]
@@ -2632,7 +3329,7 @@ mod tests {
     fn without_gl_a_video_frame_goes_through_the_tile_framebuffer() {
         let mut gfx = GraphicalFramebuffer::new(64, 64);
         let pixels: Vec<u8> = (0..64 * 64 * 4).map(|i| i as u8).collect();
-        gfx.set_video_frame(64, 64, pooled_frame(&pixels));
+        gfx.set_video_frame(64, 64, pooled_frame(&pixels), None);
         gfx.blit_pending_video();
         assert!(gfx.pending_video.is_none());
         assert_eq!(gfx.rgba, pixels);
@@ -2640,7 +3337,7 @@ mod tests {
         assert!(!gfx.show_video);
 
         // One whose size was never adopted would not fit and is dropped instead of panicking.
-        gfx.set_video_frame(64, 64, pooled_frame(&[9; 16]));
+        gfx.set_video_frame(64, 64, pooled_frame(&[9; 16]), None);
         gfx.blit_pending_video();
         assert!(gfx.pending_video.is_none());
         assert_eq!(gfx.rgba, pixels);
@@ -2994,6 +3691,119 @@ mod gl_upload_tests {
         }
     }
 
+    #[test]
+    #[ignore = "opens a hidden window and an OpenGL context; run with --ignored"]
+    fn pbo_ping_pong_partial_uploads_match_gpu_readback() {
+        let gl = LegacyGl::new();
+        let gl = &gl.context;
+        let pool = VideoTexturePool::default();
+        let frame_pool = Arc::new(proto_fdp::FdpFramePool::default());
+        let mut uploader = VideoUploader::default();
+        let mut gfx = GraphicalFramebuffer::new(16, 16);
+
+        let (w, h) = (160u16, 96u16);
+        let stride = usize::from(w) * 4;
+        let mut cur = vec![20u8; stride * usize::from(h)];
+        for px in cur.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+
+        let paint_rect = |buf: &mut [u8], x0: usize, y0: usize, rw: usize, rh: usize, rgb: [u8; 3]| {
+            for y in y0..y0 + rh {
+                for x in x0..x0 + rw {
+                    let o = y * stride + x * 4;
+                    buf[o] = rgb[0];
+                    buf[o + 1] = rgb[1];
+                    buf[o + 2] = rgb[2];
+                    buf[o + 3] = 255;
+                }
+            }
+        };
+
+        let readback = |gfx: &GraphicalFramebuffer| -> Vec<u8> {
+            let tex = gfx.active_video().expect("active video texture").native;
+            unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                let mut out = vec![0u8; stride * usize::from(h)];
+                gl.get_tex_image(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut out)),
+                );
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                out
+            }
+        };
+
+        // Frame 1 (full): allocates slot 0
+        paint_rect(&mut cur, 0, 0, 160, 96, [12, 34, 56]);
+        gfx.set_video_frame(w, h, frame_pool.frame(cur.clone()), None);
+        assert!(gfx.upload_video(gl, &pool, &mut uploader, &mut |tw, th| {
+            let native = create_video_texture(gl, tw, th)?;
+            Some((egui::TextureId::User(u64::from(native.0.get())), native))
+        }));
+        let id0 = gfx.active_video().unwrap().id();
+        assert_eq!(readback(&gfx), cur, "frame 1 GPU readback mismatch");
+
+        // Frame 2 (partial top-left): allocates slot 1 (ping-pong)
+        let prev = cur.clone();
+        paint_rect(&mut cur, 10, 12, 24, 18, [220, 40, 60]);
+        let d2 = proto_fdp::compute_rgba_dirty_rect(&prev, &cur, w, h);
+        assert!(d2.is_some());
+        gfx.set_video_frame(w, h, frame_pool.frame(cur.clone()), d2);
+        assert!(gfx.upload_video(gl, &pool, &mut uploader, &mut |tw, th| {
+            let native = create_video_texture(gl, tw, th)?;
+            Some((egui::TextureId::User(u64::from(native.0.get())), native))
+        }));
+        let id1 = gfx.active_video().unwrap().id();
+        assert_ne!(id0, id1, "frame 2 must flip to the second ping-pong texture");
+        assert_eq!(readback(&gfx), cur, "frame 2 GPU readback mismatch");
+
+        // Frame 3 (partial bottom-right): flips back to slot 0 and applies BOTH d2 and d3!
+        let prev = cur.clone();
+        paint_rect(&mut cur, 110, 60, 30, 20, [30, 210, 90]);
+        let d3 = proto_fdp::compute_rgba_dirty_rect(&prev, &cur, w, h);
+        assert!(d3.is_some());
+        gfx.set_video_frame(w, h, frame_pool.frame(cur.clone()), d3);
+        assert!(gfx.upload_video(gl, &pool, &mut uploader, &mut |tw, th| {
+            let native = create_video_texture(gl, tw, th)?;
+            Some((egui::TextureId::User(u64::from(native.0.get())), native))
+        }));
+        assert_eq!(gfx.active_video().unwrap().id(), id0, "frame 3 must flip back to slot 0");
+        assert_eq!(
+            readback(&gfx),
+            cur,
+            "slot 0 must reflect BOTH frame 2 and frame 3 partial dirty rects"
+        );
+
+        // Frame 4 (full-width band): flips to slot 1
+        let prev = cur.clone();
+        paint_rect(&mut cur, 0, 40, 160, 8, [90, 120, 240]);
+        let d4 = proto_fdp::compute_rgba_dirty_rect(&prev, &cur, w, h);
+        gfx.set_video_frame(w, h, frame_pool.frame(cur.clone()), d4);
+        assert!(gfx.upload_video(gl, &pool, &mut uploader, &mut |tw, th| {
+            let native = create_video_texture(gl, tw, th)?;
+            Some((egui::TextureId::User(u64::from(native.0.get())), native))
+        }));
+        assert_eq!(gfx.active_video().unwrap().id(), id1);
+        assert_eq!(readback(&gfx), cur, "frame 4 full-width band mismatch");
+
+        // Verify GL state cleanliness (zero errors, PBO unbound, texture unbound)
+        unsafe {
+            assert_eq!(gl.get_parameter_i32(glow::TEXTURE_BINDING_2D), 0);
+            if uploader.pbos.is_some() {
+                assert_eq!(gl.get_parameter_i32(glow::PIXEL_UNPACK_BUFFER_BINDING), 0);
+            }
+            uploader.destroy(gl);
+            for slot in gfx.video_slots.iter().flatten() {
+                gl.delete_texture(slot.texture.native);
+            }
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+        }
+    }
+
     /// Everything between a live `ferrumd --video h264` and the screen except egui's paint call:
     /// real H.264 stream over TCP -> reader task decoding into pooled buffers ->
     /// `GraphicalFramebuffer::upload_video` -> GL texture -> readback from the GPU.
@@ -3032,6 +3842,7 @@ mod gl_upload_tests {
         let gl = LegacyGl::new();
         let gl = &gl.context;
         let pool = VideoTexturePool::default();
+        let mut uploader = VideoUploader::default();
         let mut gfx = GraphicalFramebuffer::new(16, 16);
         let mut uploaded = 0usize;
         let mut last: Option<(u16, u16, Vec<u8>)> = None;
@@ -3044,12 +3855,13 @@ mod gl_upload_tests {
                 width,
                 height,
                 frame,
+                dirty_rect,
                 ..
             } = next.expect("the stream ended")
             else {
                 continue;
             };
-            gfx.set_video_frame(width, height, frame);
+            gfx.set_video_frame(width, height, frame, dirty_rect);
             last = Some((
                 width,
                 height,
@@ -3057,10 +3869,10 @@ mod gl_upload_tests {
                     .as_ref()
                     .expect("just adopted")
                     .frame
-                    .pixels
-                    .clone(),
+                    .pixels()
+                    .to_vec(),
             ));
-            assert!(gfx.upload_video(gl, &pool, &mut |w, h| {
+            assert!(gfx.upload_video(gl, &pool, &mut uploader, &mut |w, h| {
                 let native = create_video_texture(gl, w, h)?;
                 Some((egui::TextureId::User(u64::from(native.0.get())), native))
             }));
@@ -3072,7 +3884,7 @@ mod gl_upload_tests {
 
         // SAFETY: the context is current and the texture is the one `upload_video` filled.
         let read = unsafe {
-            let texture = gfx.video.as_ref().expect("uploaded").native;
+            let texture = gfx.active_video().expect("uploaded").native;
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
             let mut read = vec![0u8; pixels.len()];
             gl.get_tex_image(
@@ -3085,6 +3897,7 @@ mod gl_upload_tests {
             gl.bind_texture(glow::TEXTURE_2D, None);
             read
         };
+        uploader.destroy(gl);
         assert_eq!(read, pixels, "the GPU holds a different picture than was decoded");
         if let Ok(dump) = std::env::var("FERRUMTERM_LIVE_DUMP") {
             std::fs::write(&dump, &read).expect("write the decoded frame");
